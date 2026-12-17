@@ -49,16 +49,43 @@ pub fn current_user(state: &AppState, headers: &HeaderMap) -> Option<User> {
     credential(headers).and_then(|t| user_for_token(&state.store, &t))
 }
 
-fn is_public(method: &axum::http::Method, path: &str) -> bool {
-    if matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) {
+fn is_public(method: &axum::http::Method, path: &str, require_auth: bool) -> bool {
+    // Auth/session endpoints and ops probes stay reachable either
+    // way: the UI needs them to log in, and /health + /metrics are
+    // conventional unauthenticated surfaces.
+    if matches!(
+        path,
+        "/auth/login"
+            | "/auth/logout"
+            | "/auth/bootstrap"
+            | "/auth/status"
+            | "/auth/me"
+            | "/health"
+            | "/metrics"
+            | "/api/auth/login"
+            | "/api/auth/logout"
+            | "/api/auth/bootstrap"
+            | "/api/auth/status"
+            | "/api/auth/me"
+            | "/api/health"
+            | "/api/metrics"
+    ) {
         return true;
     }
     // NOTE: axum strips the /api nest prefix before middleware runs,
     // so paths arrive as "/auth/login" etc.
-    matches!(path, "/auth/login" | "/auth/bootstrap" | "/api/auth/login" | "/api/auth/bootstrap")
+    if !require_auth
+        && matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS)
+    {
+        return true;
+    }
+    false
 }
 
-/// Mutation guard: 401 when no user resolves for write endpoints.
+/// Mutation/read guard. With require_auth=false (default) reads are
+/// open and only mutations need a user; with require_auth=true every
+/// non-public route -- GETs and the events WebSocket included --
+/// needs a session cookie or Bearer credential.
 pub async fn auth_middleware(
     State(state): State<AppState>,
     req: Request,
@@ -66,7 +93,7 @@ pub async fn auth_middleware(
 ) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    if is_public(&method, &path) {
+    if is_public(&method, &path, state.cfg.require_auth) {
         return next.run(req).await;
     }
     let headers = req.headers().clone();

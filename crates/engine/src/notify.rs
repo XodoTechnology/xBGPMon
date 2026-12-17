@@ -3,7 +3,9 @@
 //! Each enabled `Notifier` row gets an HTTP POST when an alert opens,
 //! re-notifies, or resolves (subject to its `min_severity` floor).
 //! Payload formats: `json` (full envelope), `slack`/`discord`
-//! (chat-webhook compatible), `text` (plain summary). When `secret`
+//! (chat-webhook compatible), `telegram` (Bot API sendMessage; url is
+//! the bot endpoint e.g. https://api.telegram.org/bot<TOKEN>, chat_id
+//! comes from config), `text` (plain summary). When `secret`
 //! is set the body is signed: `X-Xbgpmon-Signature: sha256=<hmac>`
 //! over "<unix_ts>.<body>" with `X-Xbgpmon-Timestamp` (irrdb3-style).
 
@@ -194,14 +196,20 @@ impl NotifierHub {
 }
 
 /// POST an already-rendered payload with fresh HMAC headers.
+/// Telegram notifiers post to "<bot url>/sendMessage" instead.
 async fn deliver(
     client: &reqwest::Client,
     n: &Notifier,
     body: &str,
     content_type: &str,
 ) -> anyhow::Result<()> {
+    let url = if n.format == "telegram" {
+        format!("{}/sendMessage", n.url.trim_end_matches('/'))
+    } else {
+        n.url.clone()
+    };
     let mut req = client
-        .post(&n.url)
+        .post(&url)
         .header(reqwest::header::CONTENT_TYPE, content_type)
         .body(body.to_string());
     if let Some(secret) = n.secret.as_deref().filter(|s| !s.is_empty()) {
@@ -233,6 +241,36 @@ fn payload(
             serde_json::json!({ "content": text }).to_string(),
             "application/json",
         ),
+        "telegram" => {
+            // chat_id may be a string ("@channel" or "-100...") or a
+            // bare number depending on how the user copied it.
+            let chat_id = match n.config.get("chat_id") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Number(v)) => v.to_string(),
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "telegram notifier missing config.chat_id"
+                    ))
+                }
+            };
+            // Bot API caps messages at 4096 chars; summaries are one
+            // line so this is just a safety bound.
+            let text: String = text.chars().take(4000).collect();
+            // Numeric ids go out as numbers, @channel/-100... as strings.
+            let chat = chat_id
+                .parse::<i64>()
+                .map(serde_json::Value::from)
+                .unwrap_or_else(|_| serde_json::Value::from(chat_id));
+            (
+                serde_json::json!({
+                    "chat_id": chat,
+                    "text": text,
+                    "disable_webpage_preview": true,
+                })
+                .to_string(),
+                "application/json",
+            )
+        }
         "text" => (format!("{text}\n"), "text/plain"),
         _ => (
             serde_json::json!({
@@ -313,6 +351,7 @@ mod tests {
             format: fmt.into(),
             min_severity: xbgpmon_core::Severity::Info,
             groups: Vec::new(),
+            config: serde_json::json!({}),
             enabled: true,
             created_at: String::new(),
         }

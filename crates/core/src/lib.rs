@@ -377,13 +377,17 @@ pub struct Notifier {
     /// Optional HMAC secret: sends X-Xbgpmon-Signature: sha256=<hmac>
     /// over "<unix_ts>.<body>" plus X-Xbgpmon-Timestamp.
     pub secret: Option<String>,
-    /// json | slack | discord | text
+    /// json | slack | discord | telegram | text
     pub format: String,
     /// Minimum severity that triggers this notifier.
     pub min_severity: Severity,
     /// Alert groups this notifier accepts; empty = all groups.
     #[serde(default)]
     pub groups: Vec<String>,
+    /// Format-specific extras as a JSON object. Telegram uses
+    /// {"chat_id": "..."}; other formats ignore it.
+    #[serde(default)]
+    pub config: serde_json::Value,
     pub enabled: bool,
     pub created_at: String,
 }
@@ -405,6 +409,10 @@ pub struct Config {
     /// Static admin token used to bootstrap the first user when the
     /// users table is empty (X-Admin-Token header or config).
     pub bootstrap_admin_token: Option<String>,
+    /// When true, every /api route except auth/health/metrics
+    /// requires a session or API key -- including GETs and the
+    /// events WebSocket. Default false keeps reads open.
+    pub require_auth: bool,
     /// Default alert grouping when a watch has no group.
     pub default_group: String,
     /// How often (seconds) watched prefixes' IRR covering sets are
@@ -440,6 +448,7 @@ impl Default for Config {
             rtr_addr: Some("irrd3.net:3323".into()),
             ui_dir: "ui".into(),
             bootstrap_admin_token: None,
+            require_auth: false,
             default_group: "default".into(),
             irr_refresh_secs: 900,
             irr_poll_secs: 60,

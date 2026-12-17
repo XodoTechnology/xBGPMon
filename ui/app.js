@@ -22,6 +22,7 @@ const ago = (s) => {
 /* ---------------- API client ---------------- */
 const state = {
   user: null,
+  auth: null,
   stats: null,
   ws: null,
   route: "dash",
@@ -435,41 +436,72 @@ function monitorForm(m, done) {
 pages.lookup = async (main) => {
   main.innerHTML = `
     <div class="toolbar">
-      <input type="search" id="l-pfx" placeholder="prefix e.g. 1.1.1.0/24" style="min-width:280px">
+      <input type="search" id="l-pfx" placeholder="prefix e.g. 1.1.1.0/24 or 2001:4860::/32" style="min-width:280px">
       <button id="l-go">Lookup</button>
-      <input type="search" id="l-asn" placeholder="ASN e.g. 13335" style="min-width:160px">
-      <button class="ghost" id="l-asn-go">ASN</button>
+      <input type="search" id="l-asn" placeholder="ASN for RPKI check e.g. 13335" style="min-width:180px">
+      <button class="ghost" id="l-asn-go" title="observed BGP for ASN">ASN</button>
     </div>
+    <div class="sub" style="margin:6px 0">prefix lookup shows collector-observed paths, RPKI, IRR objects and local monitor state</div>
     <div id="l-out"></div>`;
+  const asnChip = (a) => `AS${a}`;
   const go = async () => {
     const p = $("#l-pfx").value.trim();
     if (!p) return;
+    const asn = $("#l-asn").value.trim();
     const out = $("#l-out");
     out.innerHTML = `<div class="card sub">loading...</div>`;
-    const [st, rov, irr] = await Promise.all([
-      api(`/prefix/${encodeURIComponent(p)}/state`).catch(() => null),
-      api(`/irrd/rov?prefix=${encodeURIComponent(p)}&asn=${encodeURIComponent($("#l-asn").value.trim() || "0")}`).catch(() => null),
-      api(`/irrd/route?prefix=${encodeURIComponent(p)}`).catch(() => null),
+    const enc = encodeURIComponent(p);
+    const [st, bgp, irr, rov] = await Promise.all([
+      api(`/prefix/${enc}/state`).catch(() => null),
+      api(`/irrd/bgp/prefix?prefix=${enc}`).catch(() => null),
+      api(`/irrd/route?prefix=${enc}`).catch(() => null),
+      asn ? api(`/irrd/rov?prefix=${enc}&asn=${encodeURIComponent(asn)}`).catch((e) => ({ error: e.message })) : null,
     ]);
+    const pathsRows = (bgp?.paths || []).map((pp) => `<tr>
+      <td class="mono sub">${esc(pp.peer)}</td>
+      <td class="mono">${esc((pp.path || []).join(" ")) || "-"}</td>
+      <td class="mono">${esc(asnChip(pp.origin))}</td>
+      <td>${pp.aspa && pp.aspa !== "none" ? esc(pp.aspa) : '<span class="sub">-</span>'}</td></tr>`).join("");
+    const aspa = bgp?.aspa || {};
     out.innerHTML = `
       <div class="grid cols-2">
-        <div class="card"><h3>Observed state</h3>
-          ${st ? `<div class="kv">
-            <dt>prefix</dt><dd>${esc(st.prefix)}</dd>
-            <dt>peers</dt><dd>${st.peers}</dd>
-            <dt>origins</dt><dd>${Object.entries(st.origins || {}).map(([a, n]) => `AS${a} (${n})`).join(", ") || "-"}</dd>
-            <dt>roas</dt><dd>${st.roa_count}</dd></div>
-          <h3 style="margin-top:14px">Paths (sample)</h3>
-          <table>${(st.paths || []).slice(0, 25).map((pp) => `<tr>
-            <td class="mono sub">${esc(pp.peer)}</td><td class="mono">${esc(pp.path)}</td></tr>`).join("")}</table>`
-          : `<div class="sub">no live state (prefix not tracked)</div>`}
+        <div class="card"><h3>Observed BGP ${bgp?.moas ? '<span class="chip high">MOAS</span>' : ""}</h3>
+          ${bgp ? `<div class="kv">
+            <dt>origins</dt><dd>${(bgp.origins || []).map(asnChip).join(", ") || "-"}</dd>
+            <dt>peers</dt><dd>${bgp.peers ?? "-"} &middot; ${bgp.routes_seen ?? "-"} routes &middot; ${bgp.paths_total ?? (bgp.paths || []).length} paths</dd>
+            ${aspa.checked ? `<dt>ASPA</dt><dd>${aspa.valid ?? 0} valid, ${aspa.invalid ?? 0} invalid, ${aspa.none ?? 0} none${aspa.unknown ? `, ${aspa.unknown} unknown` : ""}</dd>` : ""}
+            <dt>seen</dt><dd class="sub">${esc(bgp.observed_at || "-")}</dd></div>
+          ${(aspa.violations || []).length ? `<div class="sub" style="color:var(--bad,#f66);margin-top:6px">ASPA violations: ${esc(JSON.stringify(aspa.violations).slice(0, 400))}</div>` : ""}
+          <h3 style="margin-top:14px">Paths</h3>
+          <table><tr><th>Collector</th><th>AS path</th><th>Origin</th><th>ASPA</th></tr>${pathsRows || `<tr><td colspan="4" class="sub">no observed paths</td></tr>`}</table>`
+          : `<div class="sub">no observed BGP data${bgp === null ? " (irrd3 unreachable)" : ""}</div>`}
         </div>
-        <div class="card"><h3>IRR route objects</h3>
-          ${irr?.routes?.length ? `<table><tr><th>Source</th><th>Prefix</th><th>Origin</th><th>Class</th></tr>` +
-            irr.routes.slice(0, 40).map((r) => `<tr><td>${esc(r.source)}</td>
-              <td class="mono">${esc(r.prefix)}</td><td class="mono">AS${r.origin_asn ?? "?"}</td>
-              <td>${esc(r.class)}</td></tr>`).join("") + `</table>`
-            : `<div class="sub">none found${irr ? "" : " (irrd3 unreachable)"}</div>`}
+        <div>
+          <div class="card"><h3>RPKI validation ${asn ? `for ${asnChip(asn)}` : '<span class="sub">(enter ASN for check)</span>'}</h3>
+            ${rov ? (rov.error ? `<div class="sub" style="color:var(--bad,#f66)">${esc(rov.error)}</div>`
+              : `<div class="kv"><dt>state</dt><dd><span class="chip ${esc(rov.state)}">${esc(rov.state)}</span></dd>
+                <dt>VRPs</dt><dd>${(rov.vrps || []).map((v) => `<div class="mono sub">${esc(v.prefix)}${v.max_len && v.max_len !== v.prefix_len ? ` (max ${v.max_len})` : ""} origin AS${v.asn}</div>`).join("") || "-"}</dd></div>`)
+              : `<div class="sub">-</div>`}
+          </div>
+          <div class="card" style="margin-top:12px"><h3>IRR route objects</h3>
+            ${irr?.routes?.length ? `<table><tr><th>Source</th><th>Prefix</th><th>Origin</th><th>Class</th></tr>` +
+              irr.routes.slice(0, 40).map((r) => `<tr><td>${esc(r.source)}</td>
+                <td class="mono">${esc(r.prefix)}</td><td class="mono">AS${r.origin_asn ?? "?"}</td>
+                <td>${esc(r.class)}</td></tr>`).join("") + `</table>`
+              : `<div class="sub">none found${irr ? "" : " (irrd3 unreachable)"}</div>`}
+          </div>
+          <div class="card" style="margin-top:12px"><h3>Local monitor state</h3>
+            ${st ? `<div class="kv">
+              <dt>prefix</dt><dd>${esc(st.prefix)}</dd>
+              <dt>peers</dt><dd>${st.peers}</dd>
+              <dt>origins</dt><dd>${Object.entries(st.origins || {}).map(([a, n]) => `AS${a} (${n})`).join(", ") || "-"}</dd>
+              <dt>ROAs</dt><dd>${st.roa_count}</dd></div>
+            <h3 style="margin-top:14px">Paths (sample)</h3>
+            <table>${(st.paths || []).slice(0, 25).map((pp) => `<tr>
+              <td class="mono sub">${esc(pp.peer)}</td><td class="mono">${esc(pp.path)}</td></tr>`).join("")}</table>`
+            : `<div class="sub">invalid prefix</div>`}
+            ${st && !st.peers ? `<div class="sub" style="margin-top:6px">prefix not tracked by any watch -- observed data above comes from irrd3 collectors</div>` : ""}
+          </div>
         </div>
       </div>`;
   };
@@ -596,25 +628,50 @@ pages.settings = async (main) => {
       <div style="margin-top:10px;border-top:1px solid var(--border,#333);padding-top:10px">
         <div class="form-row">
           <div><label>Name</label><input id="nn-name" placeholder="slack-main"></div>
-          <div><label>Webhook URL</label><input id="nn-url" placeholder="https://hooks.slack.com/..."></div>
+          <div><label>Endpoint URL</label><input id="nn-url" placeholder="https://hooks.slack.com/..."></div>
         </div>
         <div class="form-row">
           <div><label>Format</label><select id="nn-fmt">
             <option value="json">json</option><option value="slack">slack</option>
-            <option value="discord">discord</option><option value="text">text</option></select></div>
+            <option value="discord">discord</option><option value="telegram">telegram</option>
+            <option value="text">text</option></select></div>
           <div><label>Min severity</label><select id="nn-sev">${SEV.map((s) => `<option${s === "info" ? " selected" : ""}>${s}</option>`).join("")}</select></div>
           <div><label>Secret (optional)</label><input id="nn-secret" type="password" placeholder="hmac key"></div>
           <div><label>Groups (comma-sep, empty=all)</label><input id="nn-groups" placeholder="default, noc"></div>
         </div>
+        <div class="form-row" id="nn-chatrow" style="display:none">
+          <div><label>Chat ID</label><input id="nn-chat" placeholder="123456789 or @channel or -100..."></div>
+        </div>
+        <div class="sub" id="nn-hint" style="margin:4px 0 8px"></div>
         <div style="margin-top:8px"><button class="ghost small" id="nn-add">+ Add notifier</button></div>
       </div>`;
+    const NN_HINTS = {
+      json: "any HTTP endpoint; receives the full alert JSON envelope",
+      slack: "Slack incoming webhook URL (https://hooks.slack.com/services/...)",
+      discord: "Discord channel webhook URL (https://discord.com/api/webhooks/...)",
+      telegram: "Bot API endpoint: https://api.telegram.org/bot<BOT_TOKEN> -- token from @BotFather; chat_id from @userinfobot or the target group",
+      text: "any HTTP endpoint; receives a plain-text summary",
+    };
+    const nnHint = () => {
+      const f = $("#nn-fmt").value;
+      $("#nn-hint").textContent = NN_HINTS[f] || "";
+      $("#nn-chatrow").style.display = f === "telegram" ? "" : "none";
+      $("#nn-url").placeholder = f === "telegram"
+        ? "https://api.telegram.org/bot123456:ABC..."
+        : "https://hooks.slack.com/...";
+    };
+    $("#nn-fmt").onchange = nnHint;
+    nnHint();
     $("#nn-add").onclick = async () => {
       try {
+        const fmt = $("#nn-fmt").value;
+        const chat = $("#nn-chat").value.trim();
         await api("/notifiers", { method: "POST", body: {
           name: $("#nn-name").value.trim(), url: $("#nn-url").value.trim(),
-          format: $("#nn-fmt").value, min_severity: $("#nn-sev").value,
+          format: fmt, min_severity: $("#nn-sev").value,
           secret: $("#nn-secret").value || null, enabled: true,
-          groups: $("#nn-groups").value.split(",").map((s) => s.trim()).filter(Boolean) } });
+          groups: $("#nn-groups").value.split(",").map((s) => s.trim()).filter(Boolean),
+          config: fmt === "telegram" ? { chat_id: chat } : {} } });
         toast("notifier added"); route();
       } catch (e) { toast(e.message, true); }
     };
@@ -626,7 +683,8 @@ pages.settings = async (main) => {
         await api(`/notifiers/${id}`, { method: "PUT", body: {
           name: cur.name, url: cur.url, format: cur.format,
           min_severity: cur.min_severity, secret: cur.secret,
-          groups: cur.groups || [], enabled: b.dataset.en === "1" } });
+          groups: cur.groups || [], config: cur.config || {},
+          enabled: b.dataset.en === "1" } });
         route();
       } catch (e) { toast(e.message, true); }
     }));
@@ -665,8 +723,50 @@ pages.settings = async (main) => {
   }));
 };
 
+/* ---------------- auth screens ---------------- */
+// Full-page setup (first run) or login gate (require_auth). Both
+// end in location.reload() so boot() re-runs with the new session.
+function renderAuth(mode) {
+  const isSetup = mode === "setup";
+  const needTok = isSetup && state.auth?.token_required;
+  $("#main").innerHTML = `
+    <div class="card" style="max-width:420px;margin:40px auto">
+      <h2>${isSetup ? "Initial setup" : "Log in"}</h2>
+      <div class="sub" style="margin-bottom:12px">${isSetup
+        ? "Create the admin account for this xBGPMon instance."
+        : "This instance requires authentication for all API access."}</div>
+      <div class="form-row"><div><label>Username</label><input id="au-name" autocomplete="username"></div></div>
+      <div class="form-row"><div><label>Password</label><input id="au-pass" type="password" autocomplete="${isSetup ? "new-password" : "current-password"}"></div></div>
+      ${isSetup ? `<div class="form-row"><div><label>Confirm password</label><input id="au-pass2" type="password" autocomplete="new-password"></div></div>` : ""}
+      ${needTok ? `<div class="form-row"><div><label>Setup token</label><input id="au-token" type="password" placeholder="bootstrap_admin_token from config"></div></div>` : ""}
+      <div id="au-err" class="sub" style="color:var(--bad,#f66);min-height:1.2em"></div>
+      <div style="margin-top:8px"><button id="au-go">${isSetup ? "Create admin" : "Log in"}</button></div>
+    </div>`;
+  $("#au-go").onclick = async () => {
+    const err = $("#au-err");
+    err.textContent = "";
+    const username = $("#au-name").value.trim();
+    const password = $("#au-pass").value;
+    try {
+      if (isSetup) {
+        if (password !== $("#au-pass2").value) { err.textContent = "passwords do not match"; return; }
+        await api("/auth/bootstrap", { method: "POST", body: {
+          username, password,
+          token: needTok ? $("#au-token").value : null } });
+      }
+      await api("/auth/login", { method: "POST", body: { username, password } });
+      location.reload();
+    } catch (e) { err.textContent = e.message; }
+  };
+  $("#au-pass")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("#au-go").click();
+  });
+}
+
 /* ---------------- router / ws ---------------- */
 function route() {
+  if (state.auth?.needs_setup) { renderAuth("setup"); return; }
+  if (state.auth?.require_auth && !state.user) { renderAuth("login"); return; }
   const hash = location.hash.replace(/^#\/?/, "") || "dash";
   state.route = hash.split("?")[0];
   $$("#nav a").forEach((a) => a.classList.toggle("active",
@@ -682,7 +782,7 @@ function renderUserBox() {
     ? `<span>${esc(state.user.username)}</span>`
     : `<button class="ghost small" id="ub-login">log in</button>`;
   const b = $("#ub-login");
-  if (b) b.onclick = () => { location.hash = "#/settings"; };
+  if (b) b.onclick = () => renderAuth("login");
 }
 
 function connectWs() {
@@ -728,8 +828,11 @@ function onAlertUpdate() { refreshBadge(); if (state.route === "alerts") route()
 async function boot() {
   applyTheme();
   renderUserBox();
+  try { state.auth = await api("/auth/status"); } catch { state.auth = {}; }
   try { const d = await api("/auth/me"); state.user = d.user; } catch {}
   renderUserBox();
+  if (state.auth.needs_setup) { renderAuth("setup"); return; }
+  if (state.auth.require_auth && !state.user) { renderAuth("login"); return; }
   connectWs();
   refreshBadge();
   window.addEventListener("hashchange", route);

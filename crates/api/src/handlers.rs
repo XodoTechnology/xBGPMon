@@ -385,6 +385,7 @@ pub struct NotifierBody {
     pub format: Option<String>,
     pub min_severity: Option<String>,
     pub groups: Option<Vec<String>>,
+    pub config: Option<serde_json::Value>,
     pub enabled: Option<bool>,
 }
 
@@ -393,8 +394,25 @@ fn notifier_from_body(id: i64, created_at: String, name: String, b: NotifierBody
         return Err("url must be http(s)".into());
     }
     let format = b.format.unwrap_or_else(|| "json".into());
-    if !matches!(format.as_str(), "json" | "slack" | "discord" | "text") {
-        return Err("format must be json|slack|discord|text".into());
+    if !matches!(format.as_str(), "json" | "slack" | "discord" | "telegram" | "text") {
+        return Err("format must be json|slack|discord|telegram|text".into());
+    }
+    let config = b.config.unwrap_or_else(|| serde_json::json!({}));
+    if !config.is_object() {
+        return Err("config must be a JSON object".into());
+    }
+    if format == "telegram" {
+        // url is the bot endpoint; chat_id lives in config (string or
+        // bare number both accepted).
+        let chat = config.get("chat_id").is_some_and(|c| {
+            c.is_string() || c.is_number()
+        });
+        if !chat {
+            return Err("telegram format requires config.chat_id".into());
+        }
+        if !b.url.contains("api.telegram.org/bot") {
+            return Err("telegram url must be https://api.telegram.org/bot<TOKEN>".into());
+        }
     }
     let min_severity = match b.min_severity.as_deref() {
         Some(s) => Severity::parse(s).ok_or_else(|| format!("bad min_severity '{s}'"))?,
@@ -414,6 +432,7 @@ fn notifier_from_body(id: i64, created_at: String, name: String, b: NotifierBody
             .map(|g| g.trim().to_string())
             .filter(|g| !g.is_empty())
             .collect(),
+        config,
         enabled: b.enabled.unwrap_or(true),
         created_at,
     })
@@ -666,6 +685,9 @@ pub async fn irrd_rov(State(s): State<AppState>, Query(q): Query<Q1>) -> Respons
     let (Some(p), Some(a)) = (q.prefix, q.asn) else {
         return bad_request("prefix and asn required");
     };
+    if a == 0 {
+        return bad_request("asn must be >= 1");
+    }
     irrd_json(&s, async {
         s.irrd.rov(&p, a).await.map(|r| json!({"state": r.state, "vrps": r.vrps}))
     })
@@ -806,6 +828,18 @@ pub async fn me(State(s): State<AppState>, headers: HeaderMap) -> Response {
         Some(u) => Json(json!({"user": public_user(&u)})).into_response(),
         None => Json(json!({"user": null})).into_response(),
     }
+}
+
+/// Public auth state for the UI boot: whether first-run setup is
+/// still possible and whether reads require a login.
+pub async fn auth_status(State(s): State<AppState>) -> Response {
+    let users = s.store.user_count().unwrap_or(0);
+    Json(json!({
+        "needs_setup": users == 0,
+        "require_auth": s.cfg.require_auth,
+        "token_required": s.cfg.bootstrap_admin_token.is_some(),
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]

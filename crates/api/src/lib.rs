@@ -90,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/login", post(handlers::login))
         .route("/auth/logout", post(handlers::logout))
         .route("/auth/me", get(handlers::me))
+        .route("/auth/status", get(handlers::auth_status))
         .route("/auth/bootstrap", post(handlers::bootstrap))
         .route("/keys", get(handlers::list_keys).post(handlers::create_key))
         .route("/keys/{id}", delete(handlers::delete_key))

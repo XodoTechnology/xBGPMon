@@ -75,17 +75,28 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   Snapshot races are safe (ROA ops idempotent; serial only bumps at EOD).
 - **parse_addr** accepts "host:port" (DNS resolved by TcpStream::connect).
 - **Auth**: GETs open; mutations need session cookie or Bearer
-  (session token or API key). API keys are stored as `sha256:<hex>`
+  (session token or API key). `require_auth = true` flips this:
+  every /api route incl. GETs + /ws/events needs a credential;
+  only /auth/*, /health, /metrics stay public (paths arrive
+  WITHOUT the /api prefix in middleware -- is_public matches both
+  forms anyway). API keys are stored as `sha256:<hex>`
   + last-4 hint (plaintext shown once at creation); `migrate_api_keys`
   rewrites legacy plaintext rows on open. `/api/auth/bootstrap` only
   while users table empty; `bootstrap_admin_token` config optionally
   gates it. `/api/layouts?user=N` is an admin-only override (anon or
   non-admin gets 401/403); without it layouts resolve to the caller's
-  uid (0 = anonymous bucket).
+  uid (0 = anonymous bucket). `GET /api/auth/status` (always public)
+  returns {needs_setup, require_auth, token_required}; the SPA boot
+  renders a setup screen (first run, token field iff token_required)
+  or a login gate (require_auth && anonymous), both ending in
+  location.reload().
 - **Notifiers**: `notifiers` table + `/api/notifiers` CRUD; engine
   `notify::NotifierHub` dispatches alert.open/renotify/resolved on a
   spawned task (never blocks alert path). Formats json|slack|discord|
-  text; HMAC `X-Xbgpmon-Signature: sha256=<hmac("<ts>.<body>")>` when
+  telegram|text; `config` JSON column carries format extras
+  (telegram: {"chat_id": "..."}, url = https://api.telegram.org/bot
+  <TOKEN>, posts to <url>/sendMessage; chat_id string or number).
+  HMAC `X-Xbgpmon-Signature: sha256=<hmac("<ts>.<body>")>` when
   secret set (hyper lowercases header names on the wire). List reloads
   at boot, on CRUD via `engine.reload_notifiers()`, and every 60s.
   Manual API resolves dispatch via `engine.notify_alert`.

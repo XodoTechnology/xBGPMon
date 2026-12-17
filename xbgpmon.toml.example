@@ -16,9 +16,15 @@ rtr_addr = "irrd3.net:3323"
 # Directory containing the built UI (index.html + assets)
 ui_dir = "ui"
 
-# Token required for first-run admin bootstrap (POST /api/auth/bootstrap).
-# Leave unset to allow unauthenticated first bootstrap on a trusted network.
+# Token required for first-run admin bootstrap (POST /api/auth/bootstrap
+# or the setup screen in the UI). Set this when hosting offsite so only
+# someone with the token can create the first admin account.
 # bootstrap_admin_token = "change-me"
+
+# Require a session/API key for ALL API routes, including GETs and the
+# events WebSocket (health + metrics stay public). Default false keeps
+# reads open. Pair with bootstrap_admin_token for safe offsite hosting.
+# require_auth = true
 
 # Default alert group when a watch has none
 default_group = "default"

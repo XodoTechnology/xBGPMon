@@ -46,7 +46,9 @@ single-binary HTTP+WebSocket API.
   fade-off, periodic re-notification, WebSocket push, SQLite history.
 - **Notifications**: outbound webhooks (`/api/notifiers` CRUD, UI in
   Settings) fired on alert open / re-notify / resolve. Payload formats:
-  `json` (full envelope), `slack`, `discord`, `text`; optional
+  `json` (full envelope), `slack`, `discord`, `telegram` (Bot API
+  `sendMessage`; url = `https://api.telegram.org/bot<TOKEN>`,
+  `config.chat_id` = target chat), `text`; optional
   `min_severity` floor, per-notifier `groups` routing (empty = all),
   and HMAC-SHA256 body signing (`X-Xbgpmon-Signature`/
   `X-Xbgpmon-Timestamp`, irrdb3-style). Failed deliveries persist in a
@@ -59,8 +61,11 @@ single-binary HTTP+WebSocket API.
   filters, monitor management, prefix/ASN lookup, IRR enrichment
   panels, theme editor, per-user widget layouts (REST + WS, no build
   step -- vanilla JS SPA).
-- **Auth**: argon2 password users, session cookies, API keys; reads
-  open, writes authenticated; first-run bootstrap endpoint.
+- **Auth**: argon2 password users, session cookies, API keys. Reads
+  open by default; `require_auth = true` gates every API route
+  (GETs + WebSocket included) behind login. First run shows a setup
+  screen in the UI; `bootstrap_admin_token` optionally requires a
+  config token before the admin account can be created.
 - **IRRd3 integration**: `/api/rov`, `/api/route`, `/api/whois`,
   `/api/bgp/*`, `/api/roas`, `/api/trust`, `/api/member-of`,
   `/api/set-expansion`, `/api/events` proxied through the API for the
@@ -84,15 +89,18 @@ cargo build --release
 # open http://127.0.0.1:8080
 ```
 
-First run: create the admin user (only needed once):
+First run: open the UI -- it shows a setup screen to create the admin
+user (only needed once). If `bootstrap_admin_token` is set in the
+config, the setup token field appears and must match. Equivalent API:
 
 ```bash
 curl -X POST localhost:8080/api/auth/bootstrap \
   -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"a-strong-password"}'
+  -d '{"username":"admin","password":"a-strong-password","token":"<bootstrap_admin_token if set>"}'
 ```
 
-Then log in via the UI or `POST /api/auth/login`.
+Then log in via the UI or `POST /api/auth/login`. For offsite hosting
+set `require_auth = true` so every API route needs the session.
 
 Environment overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`,
 `XBGPMON_IRRD3_URL`, `XBGPMON_RTR_ADDR`.
@@ -108,6 +116,8 @@ See `xbgpmon.toml.example`. Key knobs:
 - `alert_retention_days` -- resolved-alert retention (default 30, 0 =
   keep forever; `POST /api/alerts/purge` for manual runs)
 - `bootstrap_admin_token` -- optional token gating first-run bootstrap
+- `require_auth` -- require login for all API routes incl. GETs/WS
+  (default false = reads open; `/health` + `/metrics` always public)
 
 ## Monitor semantics (vs bgpalerter)
 
