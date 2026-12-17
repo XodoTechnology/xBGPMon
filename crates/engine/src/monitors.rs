@@ -1,0 +1,620 @@
+//! Per-event monitor evaluation. Produces candidate alerts; the
+//! engine's alert pipeline handles dedup/fade-off/persistence.
+
+use crate::rib::Rib;
+use dashmap::DashMap;
+use regex::Regex;
+use serde_json::json;
+use std::collections::HashSet;
+use tokio::sync::RwLock;
+use xbgpmon_core::*;
+use xbgpmon_enrich::{IrrdClient, RoaSet, Rov};
+use xbgpmon_pfx as pfx;
+
+/// Runtime monitor parameters merged from enabled monitor instances.
+#[derive(Debug, Clone, Default)]
+pub struct MonitorParams {
+    /// hijack: distinct peers needed before alerting
+    pub hijack_min_peers: u32,
+    /// visibility: distinct peers below which we alert
+    pub visibility_min_peers: u32,
+    /// visibility: peers needed to auto-resolve
+    pub visibility_resolve_peers: u32,
+    /// visibility: seconds a bad state must persist before alerting
+    pub visibility_confirm_secs: i64,
+    /// newprefix / rpki / path thresholds
+    pub default_min_peers: u32,
+    /// rpki: also alert on not-found (uncovered) announcements
+    pub rpki_check_uncovered: bool,
+    /// asn monitor: ASNs to watch for IRR coverage
+    pub asn_monitor_asns: Vec<u32>,
+    /// path neighbors: peers needed to confirm a new neighbor
+    pub path_min_peers: u32,
+    /// visibility sweep interval (seconds)
+    pub visibility_interval_secs: u64,
+}
+
+impl MonitorParams {
+    pub fn from_instances(instances: &[MonitorInstance]) -> Self {
+        let mut p = MonitorParams {
+            hijack_min_peers: 3,
+            visibility_min_peers: 10,
+            visibility_resolve_peers: 15,
+            visibility_confirm_secs: 120,
+            default_min_peers: 3,
+            rpki_check_uncovered: false,
+            asn_monitor_asns: Vec::new(),
+            path_min_peers: 3,
+            visibility_interval_secs: 60,
+        };
+        for m in instances.iter().filter(|m| m.enabled) {
+            let g = |k: &str| m.params.get(k).and_then(|v| v.as_u64());
+            match m.kind.as_str() {
+                "hijack" => {
+                    if let Some(v) = g("threshold_min_peers").or(g("min_peers")) {
+                        p.hijack_min_peers = v as u32;
+                    }
+                }
+                "visibility" => {
+                    if let Some(v) = g("threshold_min_peers").or(g("min_peers")) {
+                        p.visibility_min_peers = v as u32;
+                    }
+                    if let Some(v) = g("resolve_min_peers") {
+                        p.visibility_resolve_peers = v as u32;
+                    }
+                    if let Some(v) = g("confirm_seconds") {
+                        p.visibility_confirm_secs = v as i64;
+                    }
+                    if let Some(v) = g("interval_seconds") {
+                        p.visibility_interval_secs = v.clamp(10, 3600);
+                    }
+                }
+                "rpki" => {
+                    if let Some(v) = m.params.get("check_uncovered").and_then(|x| x.as_bool()) {
+                        p.rpki_check_uncovered = v;
+                    }
+                    if let Some(v) = g("threshold_min_peers") {
+                        p.default_min_peers = v as u32;
+                    }
+                }
+                "asn" | "asn_monitor" | "misconfiguration" => {
+                    if let Some(arr) = m.params.get("asns").and_then(|x| x.as_array()) {
+                        p.asn_monitor_asns.extend(
+                            arr.iter().filter_map(|x| x.as_u64().map(|v| v as u32)),
+                        );
+                    }
+                    if let Some(one) = m.params.get("asn").and_then(|x| x.as_u64()) {
+                        p.asn_monitor_asns.push(one as u32);
+                    }
+                }
+                "path_neighbors" => {
+                    if let Some(v) = g("threshold_min_peers").or(g("min_peers")) {
+                        p.path_min_peers = v as u32;
+                    }
+                }
+                _ => {}
+            }
+        }
+        p.asn_monitor_asns.sort_unstable();
+        p.asn_monitor_asns.dedup();
+        p
+    }
+}
+
+/// Mutable per-engine monitor state.
+pub struct MonitorState {
+    pub params: RwLock<MonitorParams>,
+    /// dedup_key -> Instant of last alert raise (for one-shot alerts)
+    pub fired_once: DashMap<String, ()>,
+    /// dedup_key -> first-bad timestamp for visibility confirm
+    pub vis_bad_since: DashMap<i64, i64>,
+    /// dedup_key -> Instant of last alert broadcast (fade-off)
+    pub last_fired: DashMap<String, std::time::Instant>,
+    /// (watch_id, prefix, origin) -> learned penultimate AS set
+    pub path_baseline: DashMap<(i64, Prefix, u32), HashSet<u32>>,
+    /// regexes compiled per watch for path_match
+    pub path_regex: DashMap<i64, Option<Regex>>,
+    /// dedup keys already enriched (IRR lookups done)
+    pub enriched: DashMap<String, ()>,
+}
+
+impl MonitorState {
+    pub fn new() -> Self {
+        Self {
+            params: RwLock::new(MonitorParams::default()),
+            fired_once: DashMap::new(),
+            vis_bad_since: DashMap::new(),
+            last_fired: DashMap::new(),
+            path_baseline: DashMap::new(),
+            path_regex: DashMap::new(),
+            enriched: DashMap::new(),
+        }
+    }
+}
+
+/// Context passed to monitor evaluation.
+pub struct MonCtx<'a> {
+    pub rib: &'a Rib,
+    pub roas: &'a RoaSet,
+    pub irrd: &'a IrrdClient,
+    pub state: &'a MonitorState,
+    pub default_group: &'a str,
+    pub watches: &'a DashMap<i64, Watch>,
+    pub monitored_asns: &'a dashmap::DashSet<u32>,
+}
+
+fn alert(
+    kind: &str,
+    severity: Severity,
+    watch: Option<&Watch>,
+    prefix: Option<String>,
+    asn: Option<u32>,
+    summary: String,
+    detail: serde_json::Value,
+    dedup: String,
+) -> Alert {
+    let now = chrono::Utc::now().to_rfc3339();
+    Alert {
+        id: 0,
+        kind: kind.into(),
+        severity,
+        state: AlertState::Open,
+        watch_id: watch.map(|w| w.id),
+        prefix,
+        asn,
+        summary,
+        detail,
+        group: watch.and_then(|w| w.group.clone()),
+        dedup_key: dedup,
+        first_seen: now.clone(),
+        last_seen: now,
+        count: 1,
+        acked_by: None,
+        acked_at: None,
+        silenced_until: None,
+    }
+}
+
+/// Evaluate all per-watch monitors for one BGP event.
+/// Returns alerts to raise (already dedup-keyed).
+pub async fn on_event(ctx: &MonCtx<'_>, ev: &BgpEvent, matching: &[i64]) -> Vec<Alert> {
+    let mut out = Vec::new();
+    let params = ctx.state.params.read().await.clone();
+    let syncing = ctx.rib.syncing_sources();
+
+    for &wid in matching {
+        let Some(watch) = ctx.watches.get(&wid) else { continue };
+        let w = watch.value();
+        if !w.enabled || w.pfx.is_none() {
+            continue;
+        }
+        // watch covers ev.prefix by construction (trie lookup)
+
+        // ---------- hijack ----------
+        if w.monitors.hijack {
+            if let Some(expected) = w.asn {
+                if let Some(origin) = ev.origin {
+                    if origin != expected && ev.kind == EventKind::Announce {
+                        // count peers announcing (ev.prefix, origin)
+                        let peers = ctx.rib.peer_count(ev.prefix, Some(origin), &syncing);
+                        if peers >= params.hijack_min_peers as usize {
+                            let dedup = format!("hijack:{}:{}:{}", w.id, ev.prefix.text(), origin);
+                            let paths = ctx.rib.paths_for(ev.prefix, 5);
+                            let path_strs: Vec<String> = paths
+                                .iter()
+                                .map(|p| p.path.to_space_string())
+                                .collect();
+                            out.push(alert(
+                                "hijack",
+                                Severity::High,
+                                Some(w),
+                                Some(ev.prefix.text()),
+                                Some(origin),
+                                format!(
+                                    "Possible hijack of {}: origin AS{} (expected AS{}) seen by {} peers",
+                                    ev.prefix.text(), origin, expected, peers
+                                ),
+                                json!({
+                                    "expected_asn": expected,
+                                    "origin_asn": origin,
+                                    "peers": peers,
+                                    "paths": path_strs,
+                                    "watch_prefix": w.prefix,
+                                }),
+                                dedup,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------- newprefix ----------
+        if w.monitors.newprefix && ev.kind == EventKind::Announce {
+            if let (Some(origin), Some(expected)) = (ev.origin, w.asn) {
+                if origin == expected {
+                    let key = (ev.prefix, origin);
+                    // only alert for the *watched* prefix family: the
+                    // announced prefix must be covered by the watch
+                    let seen_key = format!("np:{}:{}:{}", w.id, ev.prefix.text(), origin);
+                    // seen_announcements is global; scope per watch via
+                    // the seen_key in fired_once style -- we use a
+                    // dedicated set stored in state.fired_once with np:
+                    if !ctx.state.fired_once.contains_key(&seen_key) {
+                        ctx.state.fired_once.insert(seen_key.clone(), ());
+                        out.push(alert(
+                            "newprefix",
+                            Severity::Low,
+                            Some(w),
+                            Some(ev.prefix.text()),
+                            Some(origin),
+                            format!(
+                                "New prefix {} announced by AS{} (watched {})",
+                                ev.prefix.text(), origin, w.prefix
+                            ),
+                            json!({
+                                "path": ev.path.to_space_string(),
+                                "peer": ev.peer,
+                                "collector": ev.collector,
+                            }),
+                            format!("newprefix:{}", seen_key),
+                        ));
+                    }
+                    let _ = key;
+                }
+            }
+        }
+
+        // ---------- rpki ----------
+        if w.monitors.rpki && ev.kind == EventKind::Announce {
+            if let (Some(origin), true) = (ev.origin, !ctx.roas.is_empty()) {
+                let rov = ctx.roas.rov(&ev.prefix, origin);
+                match rov {
+                    Rov::Invalid => {
+                        let dedup = format!("rpki:{}:{}:invalid", ev.prefix.text(), origin);
+                        out.push(alert(
+                            "rpki",
+                            Severity::High,
+                            Some(w),
+                            Some(ev.prefix.text()),
+                            Some(origin),
+                            format!(
+                                "RPKI invalid: {} originated by AS{} has no covering ROA",
+                                ev.prefix.text(), origin
+                            ),
+                            json!({"rov": "invalid", "roa_serial": ctx.roas.serial}),
+                            dedup,
+                        ));
+                    }
+                    Rov::NotFound if params.rpki_check_uncovered => {
+                        let dedup = format!("rpki:{}:{}:uncovered", ev.prefix.text(), origin);
+                        out.push(alert(
+                            "rpki",
+                            Severity::Low,
+                            Some(w),
+                            Some(ev.prefix.text()),
+                            Some(origin),
+                            format!(
+                                "RPKI uncovered: {} by AS{} has no ROA",
+                                ev.prefix.text(), origin
+                            ),
+                            json!({"rov": "not-found"}),
+                            dedup,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // ---------- path_match ----------
+        if let Some(pat) = &w.monitors.path_match {
+            if ev.kind == EventKind::Announce && !ev.path.is_empty() {
+                let re = ctx
+                    .state
+                    .path_regex
+                    .entry(w.id)
+                    .or_insert_with(|| Regex::new(pat).ok());
+                if let Some(re) = re.as_ref() {
+                    let path_str = ev.path.to_space_string();
+                    if re.is_match(&path_str) {
+                        let dedup = format!(
+                            "pathmatch:{}:{}:{}",
+                            w.id,
+                            ev.prefix.text(),
+                            path_str
+                        );
+                        out.push(alert(
+                            "path",
+                            Severity::Medium,
+                            Some(w),
+                            Some(ev.prefix.text()),
+                            ev.origin,
+                            format!(
+                                "AS path match for {}: {}",
+                                ev.prefix.text(),
+                                path_str
+                            ),
+                            json!({"path": path_str, "peer": ev.peer}),
+                            dedup,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // ---------- path_neighbors ----------
+        if w.monitors.path_neighbors && ev.kind == EventKind::Announce {
+            if let Some(origin) = ev.origin {
+                if ev.path.len() >= 2 {
+                    // penultimate AS = origin's direct upstream neighbor
+                    let penult = ev.path.0[ev.path.len() - 2];
+                    let key = (w.id, ev.prefix, origin);
+                    let mut baseline = ctx
+                        .state
+                        .path_baseline
+                        .entry(key)
+                        .or_default();
+                    if baseline.is_empty() {
+                        // warmup: learn silently
+                        baseline.insert(penult);
+                    } else if !baseline.contains(&penult) {
+                        // count peers seeing this new neighbor
+                        let peers = ctx
+                            .rib
+                            .paths_for(ev.prefix, 50)
+                            .iter()
+                            .filter(|p| {
+                                p.origin == Some(origin)
+                                    && p.path.len() >= 2
+                                    && p.path.0[p.path.len() - 2] == penult
+                            })
+                            .count();
+                        if peers >= params.path_min_peers as usize {
+                            let dedup = format!(
+                                "pathnbr:{}:{}:{}:{}",
+                                w.id,
+                                ev.prefix.text(),
+                                origin,
+                                penult
+                            );
+                            out.push(alert(
+                                "path",
+                                Severity::Medium,
+                                Some(w),
+                                Some(ev.prefix.text()),
+                                Some(origin),
+                                format!(
+                                    "New upstream neighbor AS{} for {} (origin AS{})",
+                                    penult, ev.prefix.text(), origin
+                                ),
+                                json!({
+                                    "new_neighbor": penult,
+                                    "path": ev.path.to_space_string(),
+                                    "peers": peers,
+                                    "known_neighbors": baseline.iter().collect::<Vec<_>>(),
+                                }),
+                                dedup,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- asn monitor (IRR coverage) ----------
+    if ev.kind == EventKind::Announce {
+        if let Some(origin) = ev.origin {
+            if ctx.monitored_asns.contains(&origin) {
+                out.extend(check_asn_irr(ctx, ev, origin, &params).await);
+            }
+        }
+    }
+
+    out
+}
+
+/// asn-monitor: is (prefix, origin) covered by an IRR route object?
+async fn check_asn_irr(
+    ctx: &MonCtx<'_>,
+    ev: &BgpEvent,
+    origin: u32,
+    params: &MonitorParams,
+) -> Vec<Alert> {
+    let _ = params;
+    let prefix_text = ev.prefix.text();
+    // one-shot per (asn,prefix): don't re-check every update
+    let once_key = format!("asnmon:{}:{}", origin, prefix_text);
+    if ctx.state.fired_once.contains_key(&once_key) {
+        return Vec::new();
+    }
+    ctx.state.fired_once.insert(once_key, ());
+
+    let Some(routes) = ctx.irrd.route_covering(&prefix_text).await else {
+        return Vec::new(); // upstream down -- skip silently
+    };
+    // authorized if any covering route object has this origin ASN and
+    // its prefix actually covers the announced prefix
+    let authorized = routes.iter().any(|r| {
+        if r.origin_asn != Some(origin) {
+            return false;
+        }
+        match pfx::range(&r.prefix) {
+            Some(rr) => {
+                let outer = Prefix { afi: rr.afi, len: rr.len, start: rr.start };
+                outer.covers(&ev.prefix)
+            }
+            None => false,
+        }
+    });
+    if authorized {
+        return Vec::new();
+    }
+
+    let sources: Vec<String> = routes.iter().map(|r| r.source.clone()).collect();
+    vec![alert(
+        "misconfiguration",
+        Severity::Medium,
+        None,
+        Some(prefix_text.clone()),
+        Some(origin),
+        format!(
+            "AS{} announcing {} with no covering IRR route object",
+            origin, prefix_text
+        ),
+        json!({
+            "prefix": prefix_text,
+            "origin": origin,
+            "path": ev.path.to_space_string(),
+            "irr_objects_seen": sources.len(),
+            "irr_sources": sources,
+        }),
+        format!("asnmon:{}:{}", origin, prefix_text),
+    )]
+}
+
+/// Periodic visibility evaluation for all watches.
+/// Returns (alerts_to_raise, dedup_keys_to_resolve).
+pub async fn visibility_sweep(
+    ctx: &MonCtx<'_>,
+    vis_bad: &DashMap<i64, i64>,
+) -> (Vec<Alert>, Vec<String>) {
+    let params = ctx.state.params.read().await.clone();
+    let syncing = ctx.rib.syncing_sources();
+    let now = chrono::Utc::now().timestamp();
+    let mut raise = Vec::new();
+    let mut resolve = Vec::new();
+
+    for entry in ctx.watches.iter() {
+        let w = entry.value();
+        if !w.enabled || !w.monitors.visibility {
+            continue;
+        }
+        let Some(wp) = w.pfx else { continue };
+        // count peers announcing the exact watched prefix; if the
+        // watch has an owner ASN, count only that origin's peers
+        let peers = ctx.rib.peer_count(wp, w.asn, &syncing);
+        let dedup = format!("visibility:{}", w.id);
+
+        if peers < params.visibility_min_peers as usize {
+            // confirm period
+            let since = *vis_bad
+                .entry(w.id)
+                .or_insert_with(|| now);
+            if now - since >= params.visibility_confirm_secs {
+                let paths = ctx.rib.paths_for(wp, 3);
+                raise.push(alert(
+                    "visibility",
+                    Severity::Medium,
+                    Some(&w),
+                    Some(w.prefix.clone()),
+                    w.asn,
+                    format!(
+                        "Visibility loss for {}: {} peers (expected >= {})",
+                        w.prefix, peers, params.visibility_min_peers
+                    ),
+                    json!({
+                        "peers": peers,
+                        "min_peers": params.visibility_min_peers,
+                        "origins": ctx.rib.origins_for(wp),
+                        "sample_paths": paths.iter().map(|p| p.path.to_space_string()).collect::<Vec<_>>(),
+                    }),
+                    dedup.clone(),
+                ));
+            }
+        } else {
+            vis_bad.remove(&w.id);
+            if peers >= params.visibility_resolve_peers as usize {
+                resolve.push(dedup);
+            }
+        }
+    }
+    (raise, resolve)
+}
+
+/// Resolve hijack/rpki/path alerts whose condition cleared.
+/// Called periodically; checks current rib/roa state for open dedup
+/// prefixes. Cheap approximation: resolve hijack alerts when the bad
+/// (prefix,origin) peer count drops to 0.
+pub fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> Vec<String> {
+    let syncing = ctx.rib.syncing_sources();
+    let mut out = Vec::new();
+    for (dedup, prefix_text) in open_keys {
+        // dedup formats: "hijack:{wid}:{prefix}:{asn}", "rpki:{prefix}:{asn}:invalid"
+        let parts: Vec<&str> = dedup.split(':').collect();
+        if parts.first() == Some(&"hijack") && parts.len() >= 4 {
+            if let (Some(p), Some(o)) = (
+                xbgpmon_core::Prefix::parse(parts[2]),
+                parts[3].parse::<u32>().ok(),
+            ) {
+                // watch id is parts[1]; resolve when the watch is gone,
+                // disabled, now expects this origin, or the origin
+                // stopped being announced
+                let wid: i64 = parts[1].parse().unwrap_or(0);
+                let watch_ok = ctx
+                    .watches
+                    .get(&wid)
+                    .map(|w| {
+                        let w = w.value();
+                        w.enabled && w.asn != Some(o)
+                    })
+                    .unwrap_or(false);
+                if !watch_ok || ctx.rib.peer_count(p, Some(o), &syncing) == 0 {
+                    out.push(dedup.clone());
+                }
+            }
+        } else if parts.first() == Some(&"rpki") && parts.len() >= 3 {
+            if let (Some(p), Some(o)) = (
+                xbgpmon_core::Prefix::parse(parts[1]),
+                parts[2].parse::<u32>().ok(),
+            ) {
+                if ctx.roas.rov(&p, o) == Rov::Valid {
+                    out.push(dedup.clone());
+                }
+            }
+        }
+        let _ = prefix_text;
+    }
+    out
+}
+
+/// ROA-diff monitor: for each watch, diff covering ROAs vs last seen;
+/// alert on changes affecting the watched prefix+expected origin.
+pub async fn roa_diff_sweep(
+    ctx: &MonCtx<'_>,
+    last_roa_sig: &DashMap<i64, String>,
+) -> Vec<Alert> {
+    let mut out = Vec::new();
+    for entry in ctx.watches.iter() {
+        let w = entry.value();
+        if !w.enabled {
+            continue;
+        }
+        let Some(wp) = w.pfx else { continue };
+        let covering = ctx.roas.covering_roas(&wp);
+        // signature: sorted "prefix/maxlen/asn" list
+        let mut sigs: Vec<String> = covering
+            .iter()
+            .map(|r| format!("{}:{}:{}", r.prefix, r.max_len, r.asn))
+            .collect();
+        sigs.sort();
+        let sig = sigs.join("|");
+        let prev = last_roa_sig.insert(w.id, sig.clone());
+        if let Some(prev) = prev {
+            if prev != sig {
+                out.push(alert(
+                    "roa",
+                    Severity::Low,
+                    Some(&w),
+                    Some(w.prefix.clone()),
+                    w.asn,
+                    format!("ROA set changed for {}", w.prefix),
+                    json!({"roas": sigs.iter().take(20).collect::<Vec<_>>(), "count": sigs.len()}),
+                    format!("roadiff:{}:{}", w.id, ctx.roas.serial),
+                ));
+            }
+        }
+    }
+    out
+}

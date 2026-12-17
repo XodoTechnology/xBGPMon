@@ -1,0 +1,22 @@
+[Unit]
+Description=xBGPMon - BGP monitoring daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xbgpmon
+Group=xbgpmon
+WorkingDirectory=/opt/xbgpmon
+ExecStart=/opt/xbgpmon/xbgpmon --config /opt/xbgpmon/xbgpmon.toml
+Restart=on-failure
+RestartSec=5
+# hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/xbgpmon
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

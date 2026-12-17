@@ -1,0 +1,238 @@
+//! IRRd3 observed-BGP feed connector.
+//!
+//! Polls `<base>/api/bgp/prefix?prefix=<p>` for every watched prefix
+//! on an interval and diffs the returned per-collector paths into
+//! announce/withdraw events. This consumes irrd3.net's own RIS-ingest
+//! pipeline (bgp_routes), giving snapshot-resolution (hours) coverage
+//! of collectors we don't subscribe to live -- a complement to the
+//! real-time RIS Live stream, not a replacement.
+//!
+//! Params:
+//!   base_url       default https://irrd3.net
+//!   interval_secs  poll period (default 300)
+//!   max_prefixes   cap on watched prefixes polled (default 500)
+
+use anyhow::Context;
+use async_trait::async_trait;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tracing::{debug, info};
+use xbgpmon_core::{AsPath, BgpEvent, EventKind, Prefix, SourceStatus};
+use xbgpmon_pfx as pfx;
+
+use crate::{Connector, PrefixFeed, SourceMsg};
+
+pub struct IrrdFeed {
+    name: String,
+    params: Value,
+}
+
+impl IrrdFeed {
+    pub fn new(name: &str, params: Value) -> Self {
+        Self { name: name.to_string(), params }
+    }
+    fn base(&self) -> String {
+        self.params
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://irrd3.net")
+            .trim_end_matches('/')
+            .to_string()
+    }
+    fn interval(&self) -> u64 {
+        self.params.get("interval_secs").and_then(|v| v.as_u64()).unwrap_or(300)
+    }
+    fn max_prefixes(&self) -> usize {
+        self.params
+            .get("max_prefixes")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(500)
+    }
+}
+
+/// One observed path row: (prefix, collector) -> (origin, path).
+type Seen = HashMap<(String, String), (Option<u32>, Vec<u32>)>;
+
+#[async_trait]
+impl Connector for IrrdFeed {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn kind(&self) -> &str {
+        "irrd3_feed"
+    }
+
+    async fn run(
+        &self,
+        tx: mpsc::Sender<SourceMsg>,
+        prefixes: Option<PrefixFeed>,
+    ) -> anyhow::Result<()> {
+        let Some(rx) = prefixes else {
+            return Err(anyhow::anyhow!("irrd3_feed requires the watch prefix feed"));
+        };
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("xbgpmon/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let base = self.base();
+        let mut seen: Seen = HashMap::new();
+        let mut updates: u64 = 0;
+
+        loop {
+            let list = rx.borrow().clone();
+            if list.is_empty() {
+                // idle: re-check soon so newly added watches are picked
+                // up quickly instead of waiting a full interval
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+            let _ = tx
+                .send(SourceMsg::Status(SourceStatus {
+                    name: self.name.clone(),
+                    kind: self.kind().into(),
+                    connected: true,
+                    detail: Some(format!("polling {} prefixes", list.len())),
+                    updates,
+                    last_update_at: None,
+                }))
+                .await;
+
+            let mut round_updates = 0u64;
+            for pfx_text in list.iter().take(self.max_prefixes()) {
+                match self.poll_prefix(&client, &base, pfx_text).await {
+                    Ok(rows) => {
+                        round_updates += self.diff_and_emit(&tx, pfx_text, rows, &mut seen).await;
+                    }
+                    Err(e) => {
+                        debug!("{}: poll {} failed: {e:#}", self.name, pfx_text);
+                    }
+                }
+                // be polite: ~10 req/s max
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            updates += round_updates;
+            info!("{}: poll round done, {} updates", self.name, round_updates);
+            tokio::time::sleep(Duration::from_secs(self.interval())).await;
+        }
+    }
+}
+
+impl IrrdFeed {
+    /// Fetch /api/bgp/prefix and normalize to (collector -> (origin,path)).
+    async fn poll_prefix(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        prefix: &str,
+    ) -> anyhow::Result<Vec<(String, Option<u32>, Vec<u32>)>> {
+        let url = format!("{}/api/bgp/prefix?prefix={}", base, prefix);
+        let v: Value = client
+            .get(&url)
+            .send()
+            .await
+            .context("irrd3 bgp/prefix request")?
+            .error_for_status()?
+            .json()
+            .await
+            .context("irrd3 bgp/prefix json")?;
+        let mut out = Vec::new();
+        if let Some(paths) = v.get("paths").and_then(|p| p.as_array()) {
+            for p in paths {
+                let collector = p
+                    .get("peer")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let path: Vec<u32> = p
+                    .get("path")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|n| n.as_u64().map(|v| v as u32)).collect())
+                    .unwrap_or_default();
+                let origin = p
+                    .get("origin")
+                    .and_then(|x| x.as_u64())
+                    .map(|v| v as u32)
+                    .or_else(|| path.last().copied());
+                out.push((collector, origin, path));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Diff polled rows against `seen`, emit events for changes.
+    /// Returns number of events emitted.
+    async fn diff_and_emit(
+        &self,
+        tx: &mpsc::Sender<SourceMsg>,
+        prefix_text: &str,
+        rows: Vec<(String, Option<u32>, Vec<u32>)>,
+        seen: &mut Seen,
+    ) -> u64 {
+        let Some(pr) = pfx::range(prefix_text) else { return 0 };
+        let prefix = Prefix { afi: pr.afi, len: pr.len, start: pr.start };
+        let ts = chrono::Utc::now().timestamp();
+        let mut emitted = 0u64;
+
+        // current snapshot keys for this prefix
+        let mut current: HashMap<String, (Option<u32>, Vec<u32>)> = HashMap::new();
+        for (collector, origin, path) in rows {
+            current.insert(collector.clone(), (origin, path.clone()));
+            // Every poll is a fresh observation: emit an announce even
+            // when unchanged, so event-driven monitors (hijack, RPKI,
+            // path) keep evaluating steady-state routes. The engine's
+            // RIB upsert makes repeats idempotent.
+            let ev = BgpEvent {
+                kind: EventKind::Announce,
+                source: self.name.clone(),
+                collector: Some(collector.clone()),
+                peer: None,
+                peer_asn: None,
+                prefix,
+                path: AsPath::new(path.clone()),
+                origin,
+                next_hop: None,
+                communities: Vec::new(),
+                ts,
+                possible_ris: false,
+            };
+            if tx.send(SourceMsg::Event(ev)).await.is_ok() {
+                emitted += 1;
+            }
+            let key = (prefix_text.to_string(), collector.clone());
+            seen.insert(key, (origin, path));
+        }
+
+        // withdrawals: seen keys for this prefix no longer present
+        let gone: Vec<(String, String)> = seen
+            .keys()
+            .filter(|(p, _)| p == prefix_text)
+            .filter(|(_, c)| !current.contains_key(c))
+            .cloned()
+            .collect();
+        for (p, c) in gone {
+            let ev = BgpEvent {
+                kind: EventKind::Withdraw,
+                source: self.name.clone(),
+                collector: Some(c.clone()),
+                peer: None,
+                peer_asn: None,
+                prefix,
+                path: AsPath::default(),
+                origin: None,
+                next_hop: None,
+                communities: Vec::new(),
+                ts,
+                possible_ris: false,
+            };
+            if tx.send(SourceMsg::Event(ev)).await.is_ok() {
+                emitted += 1;
+            }
+            seen.remove(&(p, c.clone()));
+        }
+        emitted
+    }
+}
+

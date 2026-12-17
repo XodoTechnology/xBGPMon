@@ -1,0 +1,93 @@
+# xBGPMon -- agent notes
+
+Standalone Rust BGP monitoring service (bgpalerter-inspired) consuming
+irrd3.net services. Cargo workspace, `crates/*`.
+
+## Dev
+
+```bash
+cargo build --workspace          # or --bin xbgpmon
+cargo test --workspace           # unit tests (trie, mrt, ris parse, roa/rov)
+cargo run --bin xbgpmon -- --config xbgpmon.toml
+```
+
+Run a smoke instance:
+
+```bash
+./target/debug/xbgpmon --config /tmp/xbm-live.toml   # see /tmp examples
+# UI: http://127.0.0.1:PORT ; first run: POST /api/auth/bootstrap
+```
+
+Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
+`XBGPMON_RTR_ADDR` (empty string disables RTR).
+
+## Layout
+
+- `crates/pfx` -- prefix math vendored from irrdb3 `irrpfx`
+- `crates/core` -- shared types (Prefix, AsPath, BgpEvent, Alert, Watch,
+  Config, LiveEvent)
+- `crates/store` -- SQLite DAO (rusqlite): watches/alerts/monitors/
+  users/sessions/api_keys/layouts/kv. `resolve_*` return transitioned ids.
+- `crates/stream` -- `Connector` trait; `SourceMsg` = Event|Status|
+  Snapshot{Begin,End}. Connectors: `ris_live` (RIPE RIS Live WS),
+  `mrt_dump` (TABLE_DUMP_V2), `irrd3_feed` (/api/bgp/prefix poller).
+- `crates/enrich` -- `IrrdClient` (HTTP API+cache), `RtrClient`
+  (RFC 8210 vs irrd3.net:3323), `RoaSet` (ROV trie + ASPA).
+- `crates/engine` -- watch trie, RIB (per source/collector/prefix peer
+  paths), monitors, alert pipeline (dedup/fadeoff/confirm/resolve),
+  1s ticker driving sweeps (visibility 60s, resolve 120s, roa-diff 900s,
+  notify 300s).
+- `crates/api` -- axum REST + `/api/ws/events` + auth middleware +
+  ServeDir UI. NOTE: axum `nest("/api")` strips prefix before
+  middleware -- public paths are "/auth/login" etc. Useful debug
+  endpoint: `GET /api/rib/prefixes?limit=N` lists tracked RIB prefixes.
+- `crates/xbgpmon` -- binary: TOML config (`#[serde(default)]` on
+  Config), env overrides, graceful shutdown.
+- `ui/` -- vanilla-JS SPA (no build). theme via CSS vars persisted in
+  localStorage + `/api/layouts`.
+
+## Gotchas (learned)
+
+- **Cargo target-dir**: project `.cargo/config.toml` pins
+  `target-dir = "target"` (global config pointed at t0rm3nt's dir).
+- **ris_live `subscription_mode`**: "prefixes" sends NO initial
+  subscribe (bare UPDATE sub = full table flood); per-watch subs come
+  from the engine prefix feed. "all" = full table (needed for asn
+  monitor of arbitrary ASNs). `sub_prefixes` is cleared per session so
+  reconnects re-subscribe.
+- **irrd3_feed emits an announce per observed row per poll** (not just
+  diffs) -- steady-state routes must re-evaluate event-driven monitors.
+  Withdrawals still diff against `seen`.
+- **RTR serial persistence is DISABLED**: ROA set is in-memory, so a
+  bare serial on restart yields deltas against an empty cache. Always
+  full ResetQuery (~1M PDUs, ~20s). `RtrClient::with_serial_persistence`
+  exists for a future persisted-ROA-set mode.
+- **parse_addr** accepts "host:port" (DNS resolved by TcpStream::connect).
+- **Auth**: GETs open; mutations need session cookie or Bearer
+  (session token or API key). `/api/auth/bootstrap` only while users
+  table empty; `bootstrap_admin_token` config optionally gates it.
+- **Peer-count semantics**: RIB peers are (source,collector,peer)
+  identities; irrd3_feed contributes one pseudo-peer per RIS collector
+  (~3-20), RIS Live hundreds of real peers. Set
+  `threshold_min_peers`/`visibility` thresholds with the source mix in
+  mind (feed-only deployments see small counts).
+- **newprefix/asn-monitor one-shot state is in-memory** -- re-fires
+  after restart (by design for v1).
+- RIS Live practical sub cap ~10k prefixes (engine truncates feed).
+- **MRT AS_PATH wire format (verified vs real RIS bview 2026-12)**:
+  TABLE_DUMP_V2 stores AS_SEQUENCE(2)/AS_SET(1) with 4-octet ASNs;
+  types 3/4 are AS_CONFED_* (2-octet, stripped). AS4_PATH attr (17)
+  preferred when present (RFC 6793: same segment encoding, real ASNs
+  for OLD-speaker routes; never appears NEW-NEW). irrdb3's PHP Mrt.php
+  and rust irrcli/mrt.rs already had correct semantics -- an earlier
+  "fix" here briefly inverted asn_size; corrected + tests added both
+  places.
+- Verified live: ris_live WS subs acked + updates flow (2026-12);
+  mrt_dump verified vs spec-correct synthetic dump + real bview byte
+  inspection; irrd3_feed + RTR ROA sync verified.
+
+## Reference
+
+- bgpalerter semantics: /tmp/bgpalerter (cloned reference, may be gone)
+- irrdb3 crates reused: /root/vscode/irrdb3/rust/crates/{irrpfx,...}
+- RTR wire format: RFC 8210 + irrdb3 rust/crates/irrrtrd/src/main.rs

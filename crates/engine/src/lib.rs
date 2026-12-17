@@ -1,0 +1,689 @@
+//! xBGPMon monitoring engine.
+//!
+//! Owns: the watch trie, observed-RIB state, monitor evaluation,
+//! the alert pipeline (dedup/fade-off/persist/broadcast), BGP source
+//! connectors, and periodic sweeps (visibility, resolves, ROA diffs,
+//! alert re-notification).
+
+pub mod monitors;
+pub mod rib;
+pub mod trie;
+
+use crate::monitors::{MonCtx, MonitorState};
+use crate::rib::Rib;
+use crate::trie::WatchTrie;
+use dashmap::{DashMap, DashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc, watch};
+use tracing::{info, warn};
+use xbgpmon_core::*;
+use xbgpmon_enrich::{IrrdClient, RtrClient, SharedRoaSet};
+use xbgpmon_store::Store;
+use xbgpmon_stream::{self, SharedConnector, SnapshotPhase, SourceMsg};
+
+const EVENT_CHANNEL: usize = 65_536;
+const BROADCAST_CHANNEL: usize = 256;
+
+/// Counters: lifetime totals + per-second window (rotated by ticker).
+#[derive(Default)]
+struct Counters {
+    total: AtomicU64,
+    ann: AtomicU64,
+    wd: AtomicU64,
+    w_total: AtomicU64,
+    w_ann: AtomicU64,
+    w_wd: AtomicU64,
+}
+
+impl Counters {
+    fn event(&self, kind: EventKind) {
+        self.total.fetch_add(1, Ordering::Relaxed);
+        self.w_total.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            EventKind::Announce => {
+                self.ann.fetch_add(1, Ordering::Relaxed);
+                self.w_ann.fetch_add(1, Ordering::Relaxed);
+            }
+            EventKind::Withdraw => {
+                self.wd.fetch_add(1, Ordering::Relaxed);
+                self.w_wd.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    fn take_window(&self) -> (u64, u64, u64) {
+        (
+            self.w_total.swap(0, Ordering::Relaxed),
+            self.w_ann.swap(0, Ordering::Relaxed),
+            self.w_wd.swap(0, Ordering::Relaxed),
+        )
+    }
+}
+
+struct SourceRt {
+    status: SourceStatus,
+    #[allow(dead_code)]
+    connector: SharedConnector,
+}
+
+pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    cfg: Config,
+    store: Arc<Store>,
+    irrd: IrrdClient,
+    roas: SharedRoaSet,
+    watches: DashMap<i64, Watch>,
+    trie: tokio::sync::RwLock<WatchTrie>,
+    rib: Rib,
+    state: MonitorState,
+    monitored_asns: DashSet<u32>,
+    sources: DashMap<String, SourceRt>,
+    counters: Counters,
+    /// per-second rates (updates, announces, withdrawals)
+    rates: Mutex<(f64, f64, f64)>,
+    /// visibility "bad since" timestamps keyed by watch id
+    vis_bad: DashMap<i64, i64>,
+    /// last ROA signature per watch for roa-diff alerts
+    last_roa_sig: DashMap<i64, String>,
+    broadcast: broadcast::Sender<LiveEvent>,
+    prefix_tx: watch::Sender<Arc<Vec<String>>>,
+    started: Instant,
+    started_at: String,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+/// Extract monitored ASNs from enabled asn-monitor instances.
+fn asn_monitor_asns(monitors: &[MonitorInstance]) -> DashSet<u32> {
+    let set = DashSet::new();
+    for m in monitors.iter().filter(|m| m.enabled) {
+        if !matches!(m.kind.as_str(), "asn" | "asn_monitor" | "misconfiguration") {
+            continue;
+        }
+        if let Some(arr) = m.params.get("asns").and_then(|x| x.as_array()) {
+            for v in arr.iter().filter_map(|x| x.as_u64()) {
+                set.insert(v as u32);
+            }
+        }
+        if let Some(one) = m.params.get("asn").and_then(|x| x.as_u64()) {
+            set.insert(one as u32);
+        }
+    }
+    set
+}
+
+impl Engine {
+    /// Build the engine: load persisted watches/monitors, prepare
+    /// enrichment clients. Does not start connectors -- call start().
+    pub fn new(store: Arc<Store>, cfg: Config) -> anyhow::Result<Self> {
+        let irrd = IrrdClient::new(&cfg.irrd3_url)?;
+        let roas: SharedRoaSet =
+            Arc::new(tokio::sync::RwLock::new(xbgpmon_enrich::roa::RoaSet::new()));
+
+        let monitors = store.list_monitors()?;
+        let state = MonitorState::new();
+        let mut trie = WatchTrie::new();
+        let watches = DashMap::new();
+        for w in store.list_watches(true)? {
+            if w.enabled {
+                if let Some(p) = w.pfx {
+                    trie.insert(&p, w.id);
+                }
+            }
+            watches.insert(w.id, w);
+        }
+
+        let (broadcast, _) = broadcast::channel(BROADCAST_CHANNEL);
+        let (prefix_tx, _) = watch::channel(Arc::new(Vec::new()));
+
+        let inner = Arc::new(Inner {
+            cfg,
+            store,
+            irrd,
+            roas,
+            watches,
+            trie: tokio::sync::RwLock::new(trie),
+            rib: Rib::new(),
+            state,
+            monitored_asns: asn_monitor_asns(&monitors),
+            sources: DashMap::new(),
+            counters: Counters::default(),
+            rates: Mutex::new((0.0, 0.0, 0.0)),
+            vis_bad: DashMap::new(),
+            last_roa_sig: DashMap::new(),
+            broadcast,
+            prefix_tx,
+            started: Instant::now(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            tasks: Mutex::new(Vec::new()),
+        });
+
+        // initial monitor params (sync context: params lock is a
+        // tokio RwLock, so defer the write to first tick if needed --
+        // try_write almost always succeeds here)
+        let params = monitors::MonitorParams::from_instances(&monitors);
+        match inner.state.params.try_write() {
+            Ok(mut g) => *g = params,
+            Err(_) => {
+                let st = Arc::clone(&inner);
+                tokio::spawn(async move {
+                    *st.state.params.write().await = params;
+                });
+            }
+        }
+
+        Ok(Self { inner })
+    }
+
+    /// Start all configured BGP source connectors + background tasks.
+    /// Returns an Arc handle for the API layer.
+    pub fn start(self) -> Arc<Self> {
+        let engine = Arc::new(self);
+        Inner::start_tasks(&engine.inner);
+        engine.publish_prefixes();
+        engine
+    }
+
+    /// Subscribe to live events (alerts, stats, source status).
+    pub fn subscribe(&self) -> broadcast::Receiver<LiveEvent> {
+        self.inner.broadcast.subscribe()
+    }
+
+    /// Watch channel carrying the current watched-prefix list
+    /// (canonical texts) for connectors that support server-side
+    /// subscription filtering.
+    pub fn prefix_feed(&self) -> watch::Receiver<Arc<Vec<String>>> {
+        self.inner.prefix_tx.subscribe()
+    }
+
+    pub async fn stats(&self) -> EngineStats {
+        let (u, a, w) = *self.inner.rates.lock().unwrap();
+        let (open, total) = self.inner.store.count_alerts(None).unwrap_or((0, 0));
+        let mut sources: Vec<SourceStatus> = self
+            .inner
+            .sources
+            .iter()
+            .map(|e| e.value().status.clone())
+            .collect();
+        sources.sort_by(|a, b| a.name.cmp(&b.name));
+        EngineStats {
+            updates_per_sec: u,
+            announces_per_sec: a,
+            withdrawals_per_sec: w,
+            prefixes_tracked: self.inner.rib.tracked_count(),
+            watches: self.inner.watches.len(),
+            alerts_open: open as usize,
+            alerts_total: total as usize,
+            sources,
+            started_at: Some(self.inner.started_at.clone()),
+            uptime_secs: self.inner.started.elapsed().as_secs(),
+        }
+    }
+
+    // ---------- watch CRUD ----------
+
+    /// Create or update a watch (id==0 -> create). Rebuilds trie
+    /// entries and republishes the prefix feed.
+    pub async fn upsert_watch(&self, mut w: Watch) -> anyhow::Result<i64> {
+        let old = if w.id != 0 {
+            self.inner.watches.get(&w.id).map(|r| r.clone())
+        } else {
+            None
+        };
+        let id = self.inner.store.upsert_watch(&mut w)?;
+        if let Some(o) = old {
+            if let Some(p) = o.pfx {
+                self.inner.trie.write().await.remove(&p, id);
+            }
+        }
+        if w.enabled {
+            if let Some(p) = w.pfx {
+                self.inner.trie.write().await.insert(&p, id);
+            }
+        }
+        self.inner.watches.insert(id, w);
+        self.publish_prefixes();
+        Ok(id)
+    }
+
+    pub async fn delete_watch(&self, id: i64) -> anyhow::Result<bool> {
+        if !self.inner.store.delete_watch(id)? {
+            return Ok(false);
+        }
+        if let Some((_, w)) = self.inner.watches.remove(&id) {
+            if let Some(p) = w.pfx {
+                self.inner.trie.write().await.remove(&p, id);
+            }
+        }
+        if let Ok(ids) = self.inner.store.resolve_alerts_for_watch(id) {
+            for aid in ids {
+                let _ = self
+                    .inner
+                    .broadcast
+                    .send(LiveEvent::AlertUpdate { id: aid, state: AlertState::Resolved });
+            }
+        }
+        self.publish_prefixes();
+        Ok(true)
+    }
+
+    /// Full reload of watches from the store.
+    pub async fn reload_watches(&self) -> anyhow::Result<()> {
+        self.inner.watches.clear();
+        let mut trie = WatchTrie::new();
+        for w in self.inner.store.list_watches(true)? {
+            if w.enabled {
+                if let Some(p) = w.pfx {
+                    trie.insert(&p, w.id);
+                }
+            }
+            self.inner.watches.insert(w.id, w);
+        }
+        *self.inner.trie.write().await = trie;
+        self.publish_prefixes();
+        Ok(())
+    }
+
+    // ---------- monitor CRUD ----------
+
+    pub async fn upsert_monitor(&self, mut m: MonitorInstance) -> anyhow::Result<i64> {
+        let id = self.inner.store.upsert_monitor(&mut m)?;
+        self.reload_monitors().await?;
+        let _ = id;
+        Ok(id)
+    }
+
+    pub async fn delete_monitor(&self, id: i64) -> anyhow::Result<bool> {
+        let ok = self.inner.store.delete_monitor(id)?;
+        if ok {
+            self.reload_monitors().await?;
+        }
+        Ok(ok)
+    }
+
+    async fn reload_monitors(&self) -> anyhow::Result<()> {
+        let monitors = self.inner.store.list_monitors()?;
+        self.inner.monitored_asns.clear();
+        for v in asn_monitor_asns(&monitors).iter() {
+            self.inner.monitored_asns.insert(*v);
+        }
+        *self.inner.state.params.write().await =
+            monitors::MonitorParams::from_instances(&monitors);
+        Ok(())
+    }
+
+    // ---------- internals ----------
+
+    fn publish_prefixes(&self) {
+        let mut v: Vec<String> = self
+            .inner
+            .watches
+            .iter()
+            .filter(|e| e.enabled)
+            .filter_map(|e| e.pfx.map(|p| p.text()))
+            .collect();
+        v.sort();
+        v.dedup();
+        v.truncate(10_000); // RIS Live practical subscription cap
+        let _ = self.inner.prefix_tx.send(Arc::new(v));
+    }
+
+    async fn raise(&self, mut a: Alert) {
+        if a.group.is_none() {
+            a.group = Some(self.inner.cfg.default_group.clone());
+        }
+        let (stored, _bumped) = match self.inner.store.raise_alert(&a) {
+            Ok(x) => x,
+            Err(e) => {
+                warn!("alert persist failed: {e}");
+                return;
+            }
+        };
+        a = stored;
+
+        // fade-off: suppress repeat broadcasts for the same condition
+        let key = a.dedup_key.clone();
+        let now = Instant::now();
+        let fade = Duration::from_secs(self.inner.cfg.fadeoff_secs.max(0) as u64);
+        let suppressed = self
+            .inner
+            .state
+            .last_fired
+            .get(&key)
+            .map(|t| now.duration_since(*t) < fade)
+            .unwrap_or(false);
+        self.inner.state.last_fired.insert(key, now);
+        if suppressed {
+            return;
+        }
+        let _ = self.inner.broadcast.send(LiveEvent::Alert(Box::new(a)));
+    }
+
+    async fn resolve_keys(&self, keys: Vec<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        match self.inner.store.resolve_alerts_by_keys(&keys) {
+            Ok(ids) => {
+                for id in ids {
+                    let _ = self.inner.broadcast.send(LiveEvent::AlertUpdate {
+                        id,
+                        state: AlertState::Resolved,
+                    });
+                }
+            }
+            Err(e) => warn!("resolve failed: {e}"),
+        }
+    }
+
+    /// Process one normalized BGP event through trie -> rib -> monitors.
+    async fn process_event(&self, ev: &BgpEvent) {
+        self.inner.counters.event(ev.kind);
+
+        let matching = self.inner.trie.read().await.covering(&ev.prefix);
+        let monitored_asn = ev
+            .origin
+            .map(|o| self.inner.monitored_asns.contains(&o))
+            .unwrap_or(false);
+
+        // RIB tracking: anything under a watch, monitored-ASN
+        // traffic, or an already-tracked prefix (peer path updates).
+        let track = !matching.is_empty()
+            || monitored_asn
+            || self.inner.rib.is_tracked(&ev.prefix);
+        if track {
+            match ev.kind {
+                EventKind::Announce => {
+                    self.inner.rib.announce(ev);
+                }
+                EventKind::Withdraw => {
+                    self.inner.rib.withdraw(ev);
+                }
+            }
+        }
+
+        if matching.is_empty() && !monitored_asn {
+            return;
+        }
+
+        let roas = self.inner.roas.read().await;
+        let ctx = MonCtx {
+            rib: &self.inner.rib,
+            roas: &roas,
+            irrd: &self.inner.irrd,
+            state: &self.inner.state,
+            default_group: self.inner.cfg.default_group.as_str(),
+            watches: &self.inner.watches,
+            monitored_asns: &self.inner.monitored_asns,
+        };
+        let alerts = monitors::on_event(&ctx, ev, &matching).await;
+        for a in alerts {
+            self.raise(a).await;
+        }
+    }
+
+    /// Snapshot boundary from a snapshot-style source.
+    fn snapshot(&self, source: &str, collector: &str, phase: SnapshotPhase) {
+        self.inner.rib.snapshot(source, collector, phase);
+        if phase == SnapshotPhase::End {
+            let inner = Arc::clone(&self.inner);
+            tokio::spawn(async move {
+                Engine { inner }.visibility_sweep().await;
+            });
+        }
+    }
+
+    async fn visibility_sweep(&self) {
+        let roas = self.inner.roas.read().await;
+        let ctx = MonCtx {
+            rib: &self.inner.rib,
+            roas: &roas,
+            irrd: &self.inner.irrd,
+            state: &self.inner.state,
+            default_group: self.inner.cfg.default_group.as_str(),
+            watches: &self.inner.watches,
+            monitored_asns: &self.inner.monitored_asns,
+        };
+        let (raise, resolve) =
+            monitors::visibility_sweep(&ctx, &self.inner.vis_bad).await;
+        for a in raise {
+            self.raise(a).await;
+        }
+        self.resolve_keys(resolve).await;
+    }
+
+    async fn resolve_sweep(&self) {
+        // gather open hijack/rpki/path dedup keys and test conditions
+        let open = match self.inner.store.list_alerts(Some("open"), None, None, 1000, None) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let keys: Vec<(String, String)> = open
+            .iter()
+            .filter(|a| matches!(a.kind.as_str(), "hijack" | "rpki" | "path"))
+            .map(|a| (a.dedup_key.clone(), a.prefix.clone().unwrap_or_default()))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let roas = self.inner.roas.read().await;
+        let ctx = MonCtx {
+            rib: &self.inner.rib,
+            roas: &roas,
+            irrd: &self.inner.irrd,
+            state: &self.inner.state,
+            default_group: self.inner.cfg.default_group.as_str(),
+            watches: &self.inner.watches,
+            monitored_asns: &self.inner.monitored_asns,
+        };
+        let resolved = monitors::resolve_sweep(&ctx, &keys);
+        self.resolve_keys(resolved).await;
+    }
+
+    async fn roa_diff_sweep(&self) {
+        let roas = self.inner.roas.read().await;
+        let ctx = MonCtx {
+            rib: &self.inner.rib,
+            roas: &roas,
+            irrd: &self.inner.irrd,
+            state: &self.inner.state,
+            default_group: self.inner.cfg.default_group.as_str(),
+            watches: &self.inner.watches,
+            monitored_asns: &self.inner.monitored_asns,
+        };
+        let alerts = monitors::roa_diff_sweep(&ctx, &self.inner.last_roa_sig).await;
+        for a in alerts {
+            self.raise(a).await;
+        }
+    }
+
+    /// Re-broadcast open alerts whose last notification is older than
+    /// notify_interval_secs (bgpalerter notificationInterval).
+    async fn notify_sweep(&self) {
+        let cutoff = chrono::Utc::now()
+            - chrono::Duration::seconds(self.inner.cfg.notify_interval_secs.max(60));
+        let cutoff_s = cutoff.to_rfc3339();
+        let open = match self
+            .inner
+            .store
+            .list_alerts(Some("open"), None, None, 1000, None)
+        {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        for a in open {
+            if a.last_seen < cutoff_s {
+                let _ = self.inner.broadcast.send(LiveEvent::Alert(Box::new(a)));
+            }
+        }
+    }
+
+    /// Per-prefix observed state for the UI detail view.
+    pub async fn prefix_state(&self, prefix: &str) -> Option<serde_json::Value> {
+        let p = Prefix::parse(prefix)?;
+        let paths = self.inner.rib.paths_for(p, 200);
+        let origins = self.inner.rib.origins_for(p);
+        let roas = self.inner.roas.read().await;
+        Some(serde_json::json!({
+            "prefix": p.text(),
+            "peers": paths.len(),
+            "origins": origins,
+            "paths": paths.iter().take(50).map(|pp| serde_json::json!({
+                "origin": pp.origin,
+                "path": pp.path.to_space_string(),
+                "peer": pp.label,
+                "peer_asn": pp.peer_asn,
+                "ts": pp.ts,
+            })).collect::<Vec<_>>(),
+            "roa_count": roas.covering_roas(&p).len(),
+        }))
+    }
+
+    /// Number of prefixes currently tracked in the RIB.
+    pub async fn tracked_count(&self) -> usize {
+        self.inner.rib.tracked_count()
+    }
+
+    /// Prefixes currently tracked in the RIB (sorted, capped).
+    pub async fn tracked_prefixes(&self, limit: usize) -> Vec<String> {
+        self.inner.rib.tracked_prefixes(limit)
+    }
+}
+
+impl Inner {
+    /// Spawn connectors + background tasks. Called once from
+    /// Engine::start while we still hold Arc<Inner>.
+    fn start_tasks(self: &Arc<Self>) {
+        let mut handles = self.tasks.lock().unwrap();
+
+        // 1s ticker: per-second rates + periodic sweeps
+        {
+            let inner = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                let mut last_stats = Instant::now();
+                let mut last_vis = Instant::now() - Duration::from_secs(3600);
+                let mut last_resolve = Instant::now() - Duration::from_secs(3600);
+                let mut last_roa = Instant::now() - Duration::from_secs(3600);
+                let mut last_notify = Instant::now() - Duration::from_secs(3600);
+                let mut stat_ticks = 0u64;
+                loop {
+                    tick.tick().await;
+                    let dt = last_stats.elapsed().as_secs_f64().max(0.001);
+                    last_stats = Instant::now();
+                    let (t, a, w) = inner.counters.take_window();
+                    *inner.rates.lock().unwrap() =
+                        (t as f64 / dt, a as f64 / dt, w as f64 / dt);
+
+                    stat_ticks += 1;
+                    if stat_ticks % 5 == 0 {
+                        let engine = Engine { inner: Arc::clone(&inner) };
+                        let stats = engine.stats().await;
+                        let _ = inner.broadcast.send(LiveEvent::Stats(stats));
+                    }
+
+                    let vis_interval = inner
+                        .state
+                        .params
+                        .try_read()
+                        .map(|p| p.visibility_interval_secs)
+                        .unwrap_or(60);
+                    if last_vis.elapsed() >= Duration::from_secs(vis_interval) {
+                        last_vis = Instant::now();
+                        Engine { inner: Arc::clone(&inner) }.visibility_sweep().await;
+                    }
+                    if last_resolve.elapsed() >= Duration::from_secs(120) {
+                        last_resolve = Instant::now();
+                        Engine { inner: Arc::clone(&inner) }.resolve_sweep().await;
+                    }
+                    if last_roa.elapsed() >= Duration::from_secs(900) {
+                        last_roa = Instant::now();
+                        Engine { inner: Arc::clone(&inner) }.roa_diff_sweep().await;
+                    }
+                    if last_notify.elapsed() >= Duration::from_secs(300) {
+                        last_notify = Instant::now();
+                        Engine { inner: Arc::clone(&inner) }.notify_sweep().await;
+                    }
+                }
+            }));
+        }
+
+        // source aggregator: connectors -> process_event
+        {
+            let (tx, mut rx) = mpsc::channel::<SourceMsg>(EVENT_CHANNEL);
+            let prefix_rx = self.prefix_tx.subscribe();
+            for sc in self.cfg.sources.iter().filter(|s| s.enabled) {
+                match xbgpmon_stream::build(&sc.name, &sc.kind, &sc.params) {
+                    Ok(conn) => {
+                        info!("starting source {} ({})", sc.name, sc.kind);
+                        let tx2 = tx.clone();
+                        let prx = prefix_rx.clone();
+                        let name = sc.name.clone();
+                        let conn2 = Arc::clone(&conn);
+                        handles.push(tokio::spawn(async move {
+                            if let Err(e) = conn2.run(tx2, Some(prx)).await {
+                                warn!("source {name} exited: {e:#}");
+                            }
+                        }));
+                        self.sources.insert(
+                            sc.name.clone(),
+                            SourceRt {
+                                status: SourceStatus {
+                                    name: sc.name.clone(),
+                                    kind: sc.kind.clone(),
+                                    connected: false,
+                                    detail: Some("starting".into()),
+                                    updates: 0,
+                                    last_update_at: None,
+                                },
+                                connector: conn,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        warn!("source {} ({}) failed to build: {e:#}", sc.name, sc.kind);
+                    }
+                }
+            }
+            drop(tx);
+
+            let inner = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    match msg {
+                        SourceMsg::Event(ev) => {
+                            Engine { inner: Arc::clone(&inner) }.process_event(&ev).await;
+                        }
+                        SourceMsg::Status(s) => {
+                            if let Some(mut e) = inner.sources.get_mut(&s.name) {
+                                e.status = s.clone();
+                            }
+                            let _ = inner.broadcast.send(LiveEvent::Source(s));
+                        }
+                        SourceMsg::Snapshot { source, collector, phase } => {
+                            Engine { inner: Arc::clone(&inner) }.snapshot(&source, &collector, phase);
+                        }
+                    }
+                }
+            }));
+        }
+
+        // RTR client for RPKI ROA/ASPA sync. NOTE: no serial
+        // persistence -- the ROA set is in-memory, so every boot needs
+        // a full ResetQuery table sync; a bare serial would leave us
+        // with deltas against an empty cache.
+        if let Some(addr_s) = self.cfg.rtr_addr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match xbgpmon_enrich::parse_addr(addr_s) {
+                Ok(addr) => {
+                    let client = RtrClient::new(addr, Arc::clone(&self.roas));
+                    handles.push(tokio::spawn(async move { client.run().await }));
+                    info!("RTR client started for {addr_s}");
+                }
+                Err(e) => warn!("bad rtr_addr {addr_s}: {e}"),
+            }
+        }
+    }
+}

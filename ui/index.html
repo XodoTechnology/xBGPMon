@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xBGPMon</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='42' fill='%2338bdf8'/><text x='50' y='66' font-size='44' text-anchor='middle' fill='%230b1220' font-family='monospace' font-weight='bold'>x</text></svg>">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="brand">xBGP<span class="accent">Mon</span></div>
+    <nav id="nav">
+      <a href="#/" data-route="dash">Dashboard</a>
+      <a href="#/watches" data-route="watches">Watches</a>
+      <a href="#/alerts" data-route="alerts">Alerts <span id="alert-badge" class="badge hidden"></span></a>
+      <a href="#/monitors" data-route="monitors">Monitors</a>
+      <a href="#/lookup" data-route="lookup">Lookup</a>
+      <a href="#/settings" data-route="settings">Settings</a>
+    </nav>
+    <div id="conn" class="conn" title="live connection"><span class="dot"></span><span id="conn-label">connecting</span></div>
+    <div id="userbox"></div>
+  </header>
+  <main id="main"></main>
+</div>
+<div id="modal-root"></div>
+<div id="toast-root"></div>
+<script src="/app.js"></script>
+</body>
+</html>

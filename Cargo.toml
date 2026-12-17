@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pfx",
+    "crates/core",
+    "crates/store",
+    "crates/stream",
+    "crates/enrich",
+    "crates/engine",
+    "crates/api",
+    "crates/xbgpmon",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+xbgpmon-pfx = { path = "crates/pfx" }
+xbgpmon-core = { path = "crates/core" }
+xbgpmon-store = { path = "crates/store" }
+xbgpmon-stream = { path = "crates/stream" }
+xbgpmon-enrich = { path = "crates/enrich" }
+xbgpmon-engine = { path = "crates/engine" }
+xbgpmon-api = { path = "crates/api" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+async-trait = "0.1"
+dashmap = "6"
+regex = "1"
+
+# api / server
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

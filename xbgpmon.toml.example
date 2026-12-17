@@ -1,0 +1,68 @@
+# xBGPMon configuration
+# Copy to xbgpmon.toml and adjust. All fields optional (defaults shown).
+
+# HTTP listen address
+bind = "0.0.0.0:8080"
+
+# SQLite database path (":memory:" for ephemeral)
+database = "xbgpmon.db"
+
+# IRRd3 instance used for enrichment (ROV, route objects, whois, BGP lookups)
+irrd3_url = "https://irrd3.net"
+
+# RFC 8210 RTR endpoint for live ROA/ASPA sync (empty string disables)
+rtr_addr = "irrd3.net:3323"
+
+# Directory containing the built UI (index.html + assets)
+ui_dir = "ui"
+
+# Token required for first-run admin bootstrap (POST /api/auth/bootstrap).
+# Leave unset to allow unauthenticated first bootstrap on a trusted network.
+# bootstrap_admin_token = "change-me"
+
+# Default alert group when a watch has none
+default_group = "default"
+
+# Re-check watched prefixes' IRR covering sets this often (seconds)
+irr_refresh_secs = 900
+
+# Re-notify unresolved alerts after this many seconds
+notify_interval_secs = 86400
+
+# Minimum seconds between repeats of the same alert condition
+fadeoff_secs = 360
+
+# ---- BGP data sources ----
+# Each source: name, kind, enabled, params.
+#
+# kind "ris_live": RIPE RIS Live websocket, real-time updates.
+#   params.url            websocket url (default wss://ris-live.ripe.net/v1/ws/)
+#   params.subscription_mode  "prefixes" (subscribe per watched prefix,
+#                         recommended, ~10k cap) or "all" (full table,
+#                         needed for asn-monitor coverage of arbitrary ASNs)
+#   params.host           collector filter ("" = all)
+#   params.more_specific  include more-specifics (default true)
+#
+# kind "mrt_dump": periodic RIB snapshot from an MRT TABLE_DUMP_V2 file.
+#   params.url            http(s) URL of the dump
+#   params.interval_secs  refetch period (default 21600 = 6h)
+#   params.collector      collector label for peer accounting
+#
+# kind "irrd3_feed": poll an IRRd3 instance's observed-BGP API for watched
+#   prefixes (snapshot resolution, hours). Complements live sources.
+#   params.base_url       default https://irrd3.net
+#   params.interval_secs  poll period (default 300)
+#   params.max_prefixes   cap (default 500)
+
+[[sources]]
+name = "ris"
+kind = "ris_live"
+enabled = true
+params = { url = "wss://ris-live.ripe.net/v1/ws/", subscription_mode = "prefixes", more_specific = true }
+
+# Example: irrd3.net snapshot feed for watched prefixes
+# [[sources]]
+# name = "irrd3"
+# kind = "irrd3_feed"
+# enabled = true
+# params = { base_url = "https://irrd3.net", interval_secs = 300 }

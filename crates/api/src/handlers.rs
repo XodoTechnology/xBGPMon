@@ -1,0 +1,630 @@
+//! REST handlers.
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use xbgpmon_core::*;
+use xbgpmon_store::{Store, User};
+
+use crate::auth::{self, SESSION_COOKIE, SESSION_TTL_SECS};
+use crate::AppState;
+
+fn err(e: impl std::fmt::Display) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
+}
+
+fn bad_request(msg: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+}
+
+fn not_found(what: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error": format!("{what} not found")})),
+    )
+        .into_response()
+}
+
+// ---------- misc ----------
+
+pub async fn health(State(_s): State<AppState>) -> Json<Value> {
+    Json(json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}))
+}
+
+pub async fn stats(State(s): State<AppState>) -> Json<EngineStats> {
+    Json(s.engine.stats().await)
+}
+
+pub async fn sources(State(s): State<AppState>) -> Json<Vec<SourceStatus>> {
+    Json(s.engine.stats().await.sources)
+}
+
+// ---------- watches ----------
+
+#[derive(Deserialize)]
+pub struct WatchBody {
+    pub prefix: String,
+    pub asn: Option<u32>,
+    pub label: Option<String>,
+    pub group: Option<String>,
+    pub enabled: Option<bool>,
+    pub monitors: Option<WatchMonitors>,
+}
+
+fn watch_from_body(id: i64, b: WatchBody) -> Watch {
+    Watch {
+        id,
+        prefix: b.prefix,
+        pfx: None,
+        asn: b.asn,
+        label: b.label,
+        group: b.group,
+        monitors: b.monitors.unwrap_or_default(),
+        enabled: b.enabled.unwrap_or(true),
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
+}
+
+pub async fn list_watches(State(s): State<AppState>) -> Response {
+    match s.store.list_watches(true) {
+        Ok(v) => Json(json!({"watches": v})).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn get_watch(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
+    match s.store.get_watch(id) {
+        Ok(Some(w)) => Json(w).into_response(),
+        Ok(None) => not_found("watch"),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn create_watch(
+    State(s): State<AppState>,
+    Json(b): Json<WatchBody>,
+) -> Response {
+    let mut w = watch_from_body(0, b);
+    match s.engine.upsert_watch(w.clone()).await {
+        Ok(id) => {
+            w.id = id;
+            (StatusCode::CREATED, Json(w)).into_response()
+        }
+        Err(e) => bad_request(&e.to_string()),
+    }
+}
+
+pub async fn update_watch(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Json(b): Json<WatchBody>,
+) -> Response {
+    let mut w = watch_from_body(id, b);
+    match s.engine.upsert_watch(w.clone()).await {
+        Ok(_) => {
+            w.id = id;
+            Json(w).into_response()
+        }
+        Err(e) => bad_request(&e.to_string()),
+    }
+}
+
+pub async fn delete_watch(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
+    match s.engine.delete_watch(id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found("watch"),
+        Err(e) => err(e),
+    }
+}
+
+// ---------- monitors ----------
+
+#[derive(Deserialize)]
+pub struct MonitorBody {
+    pub name: String,
+    pub kind: String,
+    pub channel: Option<String>,
+    pub enabled: Option<bool>,
+    pub params: Option<Value>,
+}
+
+pub async fn list_monitors(State(s): State<AppState>) -> Response {
+    match s.store.list_monitors() {
+        Ok(v) => Json(json!({"monitors": v})).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn create_monitor(
+    State(s): State<AppState>,
+    Json(b): Json<MonitorBody>,
+) -> Response {
+    let mut m = MonitorInstance {
+        id: 0,
+        name: b.name,
+        kind: b.kind,
+        channel: b.channel.unwrap_or_else(|| "default".into()),
+        enabled: b.enabled.unwrap_or(true),
+        params: b.params.unwrap_or_else(|| json!({})),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    match s.engine.upsert_monitor(m.clone()).await {
+        Ok(id) => {
+            m.id = id;
+            (StatusCode::CREATED, Json(m)).into_response()
+        }
+        Err(e) => err(e),
+    }
+}
+
+pub async fn get_monitor(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
+    match s.store.list_monitors() {
+        Ok(v) => match v.into_iter().find(|m| m.id == id) {
+            Some(m) => Json(m).into_response(),
+            None => not_found("monitor"),
+        },
+        Err(e) => err(e),
+    }
+}
+
+pub async fn update_monitor(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Json(b): Json<MonitorBody>,
+) -> Response {
+    let mut m = MonitorInstance {
+        id,
+        name: b.name,
+        kind: b.kind,
+        channel: b.channel.unwrap_or_else(|| "default".into()),
+        enabled: b.enabled.unwrap_or(true),
+        params: b.params.unwrap_or_else(|| json!({})),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    match s.engine.upsert_monitor(m.clone()).await {
+        Ok(_) => {
+            m.id = id;
+            Json(m).into_response()
+        }
+        Err(e) => err(e),
+    }
+}
+
+pub async fn delete_monitor(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
+    match s.engine.delete_monitor(id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found("monitor"),
+        Err(e) => err(e),
+    }
+}
+
+// ---------- alerts ----------
+
+#[derive(Deserialize)]
+pub struct AlertQuery {
+    pub state: Option<String>,
+    pub kind: Option<String>,
+    pub prefix: Option<String>,
+    pub limit: Option<u32>,
+    pub before_id: Option<i64>,
+}
+
+pub async fn list_alerts(
+    State(s): State<AppState>,
+    Query(q): Query<AlertQuery>,
+) -> Response {
+    match s.store.list_alerts(
+        q.state.as_deref(),
+        q.kind.as_deref(),
+        q.prefix.as_deref(),
+        q.limit.unwrap_or(100),
+        q.before_id,
+    ) {
+        Ok(v) => Json(json!({"alerts": v})).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn alert_counts(State(s): State<AppState>) -> Response {
+    match s.store.count_alerts(None) {
+        Ok((open, total)) => Json(json!({"open": open, "total": total})).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn get_alert(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
+    match s.store.get_alert(id) {
+        Ok(Some(a)) => Json(a).into_response(),
+        Ok(None) => not_found("alert"),
+        Err(e) => err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AlertStateBody {
+    pub state: String,
+    pub actor: Option<String>,
+    pub silenced_until: Option<String>,
+}
+
+pub async fn set_alert_state(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Json(b): Json<AlertStateBody>,
+) -> Response {
+    let state = match b.state.as_str() {
+        "open" => AlertState::Open,
+        "acked" => AlertState::Acked,
+        "silenced" => AlertState::Silenced,
+        "resolved" => AlertState::Resolved,
+        other => return bad_request(&format!("bad state '{other}'")),
+    };
+    match s.store.set_alert_state(id, state, b.actor.as_deref(), b.silenced_until.as_deref()) {
+        Ok(Some(a)) => Json(a).into_response(),
+        Ok(None) => not_found("alert"),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn delete_alert(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
+    // treat delete as resolve (keeps history semantics clean)
+    match s.store.set_alert_state(id, AlertState::Resolved, None, None) {
+        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => not_found("alert"),
+        Err(e) => err(e),
+    }
+}
+
+// ---------- prefix state ----------
+
+pub async fn prefix_state(
+    State(s): State<AppState>,
+    Path(prefix): Path<String>,
+) -> Response {
+    match s.engine.prefix_state(&prefix).await {
+        Some(v) => Json(v).into_response(),
+        None => bad_request("invalid prefix"),
+    }
+}
+
+/// GET /api/rib/prefixes?limit=N -- prefixes currently tracked in the RIB.
+pub async fn rib_prefixes(
+    State(s): State<AppState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(500)
+        .min(10_000);
+    let total = s.engine.tracked_count().await;
+    Json(serde_json::json!({
+        "count": total,
+        "truncated": total > limit,
+        "prefixes": s.engine.tracked_prefixes(limit).await,
+    }))
+    .into_response()
+}
+
+// ---------- irrd3 proxy ----------
+
+#[derive(Deserialize)]
+pub struct Q1 {
+    pub prefix: Option<String>,
+    pub asn: Option<u32>,
+    pub q: Option<String>,
+    pub src: Option<String>,
+    pub pk: Option<String>,
+    pub class: Option<String>,
+    pub name: Option<String>,
+}
+
+async fn irrd_json(
+    _s: &AppState,
+    f: impl std::future::Future<Output = Option<Value>>,
+) -> Response {
+    match f.await {
+        Some(v) => Json(v).into_response(),
+        None => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "irrd3 upstream error or missing params"})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn irrd_rov(State(s): State<AppState>, Query(q): Query<Q1>) -> Response {
+    let (Some(p), Some(a)) = (q.prefix, q.asn) else {
+        return bad_request("prefix and asn required");
+    };
+    irrd_json(&s, async {
+        s.irrd.rov(&p, a).await.map(|r| json!({"state": r.state, "vrps": r.vrps}))
+    })
+    .await
+}
+
+pub async fn irrd_route(State(s): State<AppState>, Query(q): Query<Q1>) -> Response {
+    let Some(p) = q.prefix else { return bad_request("prefix required") };
+    irrd_json(&s, async {
+        s.irrd
+            .route_covering(&p)
+            .await
+            .map(|routes| json!({"prefix": p, "routes": routes.iter().map(|r| json!({
+                "class": r.class, "pk": r.pk, "source": r.source,
+                "prefix": r.prefix, "origin_asn": r.origin_asn,
+            })).collect::<Vec<_>>()}))
+    })
+    .await
+}
+
+pub async fn irrd_whois(State(s): State<AppState>, Query(q): Query<Q1>) -> Response {
+    let Some(query) = q.q else { return bad_request("q required") };
+    match s.irrd.whois(&query).await {
+        Some(text) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response(),
+        None => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "irrd3 upstream error"})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn irrd_bgp_prefix(State(s): State<AppState>, Query(q): Query<Q1>) -> Response {
+    let Some(p) = q.prefix else { return bad_request("prefix required") };
+    irrd_json(&s, s.irrd.bgp_prefix(&p)).await
+}
+
+pub async fn irrd_bgp_asn(State(s): State<AppState>, Query(q): Query<Q1>) -> Response {
+    let Some(a) = q.asn else { return bad_request("asn required") };
+    irrd_json(&s, s.irrd.bgp_asn(a)).await
+}
+
+pub async fn irrd_bgp_origins(State(s): State<AppState>, Query(q): Query<Q1>) -> Response {
+    let Some(p) = q.prefix else { return bad_request("prefix required") };
+    irrd_json(&s, s.irrd.bgp_origins(&p)).await
+}
+
+pub async fn irrd_roas(State(s): State<AppState>, Query(q): Query<Q1>) -> Response {
+    let Some(a) = q.asn else { return bad_request("asn required") };
+    irrd_json(&s, s.irrd.roas(a)).await
+}
+
+pub async fn irrd_trust(State(s): State<AppState>, Query(q): Query<Q1>) -> Response {
+    let (Some(src), Some(pk), Some(class)) = (q.src, q.pk, q.class) else {
+        return bad_request("src, pk and class required");
+    };
+    irrd_json(&s, s.irrd.trust(&src, &pk, &class)).await
+}
+
+pub async fn irrd_member_of(
+    State(s): State<AppState>,
+    Path(target): Path<String>,
+) -> Response {
+    irrd_json(&s, s.irrd.member_of(&target)).await
+}
+
+pub async fn irrd_set_expansion(State(s): State<AppState>, Query(q): Query<Q1>) -> Response {
+    let Some(n) = q.name else { return bad_request("name required") };
+    irrd_json(&s, s.irrd.set_expansion(&n)).await
+}
+
+// ---------- auth ----------
+
+#[derive(Deserialize)]
+pub struct LoginBody {
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn login(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<LoginBody>,
+) -> Response {
+    let user = match s.store.get_user_by_name(&b.username) {
+        Ok(Some(u)) => u,
+        _ => return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad credentials"}))).into_response(),
+    };
+    if !Store::verify_password(&user.pass_hash, &b.password) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad credentials"}))).into_response();
+    }
+    let token = xbgpmon_store::random_token(32);
+    if let Err(e) = s.store.create_session(&token, user.id, SESSION_TTL_SECS) {
+        return err(e);
+    }
+    let _ = s.store.touch_login(user.id);
+    let cookie = format!(
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        SESSION_TTL_SECS
+    );
+    let secure = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == "https")
+        .unwrap_or(false);
+    let cookie = if secure { format!("{cookie}; Secure") } else { cookie };
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({"token": token, "user": public_user(&user)})),
+    )
+        .into_response()
+}
+
+pub async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(t) = auth::credential(&headers) {
+        let _ = s.store.delete_session(&t);
+    }
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, format!("{SESSION_COOKIE}=; Path=/; HttpOnly; Max-Age=0"))],
+        Json(json!({"ok": true})),
+    )
+        .into_response()
+}
+
+pub fn public_user(u: &User) -> Value {
+    json!({"id": u.id, "username": u.username, "role": u.role, "created_at": u.created_at})
+}
+
+pub async fn me(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    match auth::current_user(&s, &headers) {
+        Some(u) => Json(json!({"user": public_user(&u)})).into_response(),
+        None => Json(json!({"user": null})).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BootstrapBody {
+    pub username: String,
+    pub password: String,
+    pub token: Option<String>,
+}
+
+pub async fn bootstrap(
+    State(s): State<AppState>,
+    Json(b): Json<BootstrapBody>,
+) -> Response {
+    match s.store.user_count() {
+        Ok(0) => {}
+        Ok(_) => return (StatusCode::CONFLICT, Json(json!({"error": "already bootstrapped"}))).into_response(),
+        Err(e) => return err(e),
+    }
+    if let Some(expected) = &s.cfg.bootstrap_admin_token {
+        if b.token.as_deref() != Some(expected.as_str()) {
+            return (StatusCode::FORBIDDEN, Json(json!({"error": "bad bootstrap token"}))).into_response();
+        }
+    }
+    if b.username.is_empty() || b.password.len() < 8 {
+        return bad_request("username required, password >= 8 chars");
+    }
+    let hash = Store::hash_password(&b.password);
+    match s.store.create_user(&b.username, &hash, "admin") {
+        Ok(id) => (StatusCode::CREATED, Json(json!({"id": id}))).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+// ---------- api keys ----------
+
+#[derive(Deserialize)]
+pub struct KeyBody {
+    pub name: Option<String>,
+}
+
+fn require_user(s: &AppState, headers: &HeaderMap) -> Result<User, Response> {
+    auth::current_user(s, headers).ok_or_else(|| {
+        (StatusCode::UNAUTHORIZED, Json(json!({"error": "auth required"}))).into_response()
+    })
+}
+
+pub async fn list_keys(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match require_user(&s, &headers) { Ok(u) => u, Err(r) => return r };
+    match s.store.list_api_keys(user.id) {
+        Ok(keys) => Json(json!({"keys": keys})).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn create_key(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<KeyBody>,
+) -> Response {
+    let user = match require_user(&s, &headers) { Ok(u) => u, Err(r) => return r };
+    let key = xbgpmon_store::random_token(24);
+    let name = b.name.unwrap_or_else(|| "default".into());
+    match s.store.create_api_key(&key, user.id, &name) {
+        Ok(()) => (StatusCode::CREATED, Json(json!({"key": key, "name": name}))).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn delete_key(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Response {
+    let user = match require_user(&s, &headers) { Ok(u) => u, Err(r) => return r };
+    match s.store.delete_api_key(&key, user.id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found("key"),
+        Err(e) => err(e),
+    }
+}
+
+// ---------- layouts ----------
+
+#[derive(Deserialize)]
+pub struct LayoutQuery {
+    pub user: Option<i64>,
+}
+
+fn layout_uid(s: &AppState, headers: &HeaderMap, q: Option<i64>) -> i64 {
+    if let Some(u) = q {
+        return u;
+    }
+    auth::current_user(s, headers).map(|u| u.id).unwrap_or(0)
+}
+
+pub async fn list_layouts(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let uid = layout_uid(&s, &headers, None);
+    match s.store.list_layouts(uid) {
+        Ok(v) => Json(json!({"layouts": v})).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn get_layout(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<LayoutQuery>,
+) -> Response {
+    let uid = layout_uid(&s, &headers, q.user);
+    match s.store.get_layout(uid, &name) {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => not_found("layout"),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn put_layout(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<LayoutQuery>,
+    Json(data): Json<Value>,
+) -> Response {
+    let uid = layout_uid(&s, &headers, q.user);
+    match s.store.put_layout(uid, &name, &data) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn delete_layout(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<LayoutQuery>,
+) -> Response {
+    let uid = layout_uid(&s, &headers, q.user);
+    match s.store.delete_layout(uid, &name) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found("layout"),
+        Err(e) => err(e),
+    }
+}
+

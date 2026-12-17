@@ -1,0 +1,629 @@
+/* xBGPMon SPA -- vanilla JS, hash-routed, WebSocket live updates. */
+"use strict";
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtTime = (s) => {
+  if (!s) return "-";
+  const d = new Date(s);
+  return isNaN(d) ? s : d.toLocaleString();
+};
+const ago = (s) => {
+  if (!s) return "-";
+  const t = (Date.now() - new Date(s)) / 1000;
+  if (t < 60) return `${Math.floor(t)}s ago`;
+  if (t < 3600) return `${Math.floor(t / 60)}m ago`;
+  if (t < 86400) return `${Math.floor(t / 3600)}h ago`;
+  return `${Math.floor(t / 86400)}d ago`;
+};
+
+/* ---------------- API client ---------------- */
+const state = {
+  user: null,
+  stats: null,
+  ws: null,
+  route: "dash",
+  theme: loadTheme(),
+};
+
+async function api(path, opts = {}) {
+  const res = await fetch("/api" + path, {
+    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+    credentials: "same-origin",
+    ...opts,
+    body: opts.body && typeof opts.body !== "string" ? JSON.stringify(opts.body) : opts.body,
+  });
+  if (res.status === 204) return null;
+  const ct = res.headers.get("content-type") || "";
+  const data = ct.includes("json") ? await res.json() : await res.text();
+  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function toast(msg, isErr = false) {
+  const el = document.createElement("div");
+  el.className = "toast" + (isErr ? " err" : "");
+  el.textContent = msg;
+  $("#toast-root").appendChild(el);
+  setTimeout(() => el.remove(), 5000);
+}
+
+/* ---------------- theme ---------------- */
+const THEME_VARS = ["bg", "bg2", "bg3", "panel", "border", "text", "muted",
+  "accent", "accent2", "ok", "warn", "bad", "crit", "radius", "font", "mono"];
+const THEMES = {
+  "Midnight": {},
+  "Slate": { bg: "#0f172a", bg2: "#1e293b", bg3: "#334155", panel: "#1e293b",
+    border: "#475569", text: "#e2e8f0", muted: "#94a3b8", accent: "#38bdf8" },
+  "Forest": { bg: "#0a1410", bg2: "#10201a", bg3: "#1a3327", panel: "#12251c",
+    border: "#2d5a44", text: "#d7f0e3", muted: "#8fb8a4", accent: "#4ade80" },
+  "Sunset": { bg: "#1a1210", bg2: "#241a16", bg3: "#3a2a22", panel: "#2a1f1a",
+    border: "#57402f", text: "#f5e6d8", muted: "#c4a88f", accent: "#fb923c" },
+  "Mono": { bg: "#111", bg2: "#181818", bg3: "#222", panel: "#1a1a1a",
+    border: "#333", text: "#eee", muted: "#999", accent: "#eee",
+    accent2: "#ccc", ok: "#ccc", warn: "#ccc", bad: "#fff", crit: "#fff" },
+};
+
+function loadTheme() {
+  try { return JSON.parse(localStorage.getItem("xbm-theme") || "{}"); }
+  catch { return {}; }
+}
+function applyTheme() {
+  const r = document.documentElement.style;
+  for (const k of THEME_VARS) {
+    if (state.theme[k]) r.setProperty(`--${k}`, state.theme[k]);
+    else r.removeProperty(`--${k}`);
+  }
+  localStorage.setItem("xbm-theme", JSON.stringify(state.theme));
+}
+
+/* ---------------- modal ---------------- */
+function openModal(title, bodyHtml, onSubmit) {
+  const root = $("#modal-root");
+  root.innerHTML = `
+    <div class="modal-backdrop"><div class="modal">
+      <h2>${esc(title)}</h2>${bodyHtml}
+      <div class="actions">
+        <button class="ghost" id="m-cancel">Cancel</button>
+        <button id="m-ok">Save</button>
+      </div>
+    </div></div>`;
+  $("#m-cancel").onclick = () => (root.innerHTML = "");
+  $("#m-ok").onclick = async () => {
+    try { await onSubmit(); root.innerHTML = ""; }
+    catch (e) { toast(e.message, true); }
+  };
+}
+
+/* ---------------- shared bits ---------------- */
+const SEV_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+function severityChip(s) { return `<span class="chip ${esc(s)}">${esc(s)}</span>`; }
+function stateChip(s) { return `<span class="chip state-${esc(s)}">${esc(s)}</span>`; }
+
+async function refreshBadge() {
+  try {
+    const c = await api("/alerts/counts");
+    const b = $("#alert-badge");
+    if (c.open > 0) { b.textContent = c.open; b.classList.remove("hidden"); }
+    else b.classList.add("hidden");
+  } catch {}
+}
+
+/* ---------------- pages ---------------- */
+const pages = {};
+
+pages.dash = async (main) => {
+  main.innerHTML = `
+    <div class="grid cols-4" id="stat-cards"></div>
+    <div class="grid cols-2" style="margin-top:14px">
+      <div class="card"><h3>Sources</h3><div id="sources"></div></div>
+      <div class="card"><h3>Recent alerts</h3><div class="feed" id="feed"></div></div>
+    </div>`;
+  renderStats();
+  renderSources();
+  loadFeed();
+};
+
+async function renderStats() {
+  const el = $("#stat-cards");
+  if (!el) return;
+  const st = state.stats || (await api("/stats").catch(() => null));
+  if (!st) { el.innerHTML = `<div class="card">stats unavailable</div>`; return; }
+  state.stats = st;
+  const cards = [
+    ["Updates/s", st.updates_per_sec.toFixed(0), "live BGP updates"],
+    ["Announces/s", st.announces_per_sec.toFixed(0), `${st.withdrawals_per_sec.toFixed(0)} withdrawals/s`],
+    ["Tracked prefixes", st.prefixes_tracked, "in observed RIB"],
+    ["Open alerts", st.alerts_open, `${st.alerts_total} total`],
+    ["Watches", st.watches, "monitored prefixes"],
+    ["Uptime", fmtUptime(st.uptime_secs), st.started_at ? `since ${fmtTime(st.started_at)}` : ""],
+  ];
+  el.innerHTML = cards.map(([k, v, sub]) => `
+    <div class="card"><div class="sub">${esc(k)}</div>
+      <div class="stat">${esc(v)}</div><div class="sub">${esc(sub)}</div></div>`).join("");
+}
+function fmtUptime(s) {
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+}
+
+async function renderSources() {
+  const el = $("#sources");
+  if (!el) return;
+  const srcs = await api("/sources").catch(() => []);
+  el.innerHTML = srcs.length ? `<table><tr><th>Source</th><th>Kind</th><th>State</th><th>Updates</th></tr>` +
+    srcs.map((s) => `<tr>
+      <td class="mono">${esc(s.name)}</td><td>${esc(s.kind)}</td>
+      <td>${s.connected ? '<span class="chip low" style="background:#123524;color:#86efac">connected</span>'
+        : `<span class="chip medium">${esc(s.detail || "down")}</span>`}</td>
+      <td class="mono">${s.updates}</td></tr>`).join("") + `</table>`
+    : `<div class="sub">no sources configured</div>`;
+}
+
+async function loadFeed() {
+  const el = $("#feed");
+  if (!el) return;
+  const d = await api("/alerts?state=open&limit=25").catch(() => ({ alerts: [] }));
+  el.innerHTML = d.alerts.length ? d.alerts.map(alertRow).join("") :
+    `<div class="sub">no open alerts</div>`;
+}
+function alertRow(a) {
+  return `<div class="feed-item">
+    <div>${severityChip(a.severity)} <span class="chip kind">${esc(a.kind)}</span>
+      <span class="t">${ago(a.last_seen)}</span></div>
+    <div class="sum">${esc(a.summary)}</div></div>`;
+}
+
+/* ---------- watches ---------- */
+pages.watches = async (main) => {
+  main.innerHTML = `
+    <div class="toolbar">
+      <button id="w-add">+ Add watch</button>
+      <span class="spacer"></span>
+      <input type="search" id="w-filter" placeholder="filter prefix/label/asn">
+    </div>
+    <div class="card"><table id="w-table">
+      <tr><th>Prefix</th><th>ASN</th><th>Label</th><th>Group</th><th>Monitors</th><th>State</th><th></th></tr>
+    </table></div>`;
+  $("#w-add").onclick = () => watchForm(null, () => route());
+  $("#w-filter").oninput = renderWatchRows;
+  await renderWatchRows();
+};
+
+let watchCache = [];
+async function renderWatchRows() {
+  const d = await api("/watches").catch(() => ({ watches: [] }));
+  watchCache = d.watches || [];
+  const f = ($("#w-filter")?.value || "").toLowerCase();
+  const rows = watchCache.filter((w) =>
+    !f || w.prefix.includes(f) || (w.label || "").toLowerCase().includes(f) ||
+    String(w.asn || "").includes(f));
+  $("#w-table").innerHTML =
+    `<tr><th>Prefix</th><th>ASN</th><th>Label</th><th>Group</th><th>Monitors</th><th>State</th><th></th></tr>` +
+    rows.map((w) => {
+      const mons = Object.entries(w.monitors || {}).filter(([k, v]) => v && k !== "path_match")
+        .map(([k]) => k).join(", ");
+      return `<tr>
+        <td class="mono">${esc(w.prefix)}</td>
+        <td class="mono">${w.asn ? "AS" + w.asn : "-"}</td>
+        <td>${esc(w.label || "")}</td>
+        <td>${esc(w.group || "")}</td>
+        <td class="sub">${esc(mons || "-")}</td>
+        <td>${w.enabled ? '<span class="pill" style="color:var(--ok)">on</span>' : '<span class="pill">off</span>'}</td>
+        <td style="white-space:nowrap">
+          <button class="ghost small" data-edit="${w.id}">edit</button>
+          <button class="danger small" data-del="${w.id}">del</button>
+        </td></tr>`;
+    }).join("");
+  $$("#w-table [data-edit]").forEach((b) => (b.onclick = () => {
+    const w = watchCache.find((x) => x.id == b.dataset.edit);
+    if (w) watchForm(w, () => route());
+  }));
+  $$("#w-table [data-del]").forEach((b) => (b.onclick = async () => {
+    if (!confirm("Delete this watch? Its alerts will be resolved.")) return;
+    try { await api(`/watches/${b.dataset.del}`, { method: "DELETE" }); toast("watch deleted"); route(); }
+    catch (e) { toast(e.message, true); }
+  }));
+}
+
+function watchForm(w, done) {
+  const isNew = !w;
+  w = w || { prefix: "", asn: null, label: "", group: "", enabled: true,
+    monitors: { hijack: true, visibility: true, newprefix: false, rpki: true,
+      path_neighbors: false, path_match: null } };
+  const m = w.monitors || {};
+  openModal(isNew ? "Add watch" : `Edit ${w.prefix}`, `
+    <div class="form-row">
+      <div><label>Prefix (CIDR)</label><input id="f-prefix" value="${esc(w.prefix)}" placeholder="1.2.3.0/24"></div>
+      <div><label>Origin ASN</label><input id="f-asn" value="${w.asn ?? ""}" placeholder="13335"></div>
+    </div>
+    <div class="form-row">
+      <div><label>Label</label><input id="f-label" value="${esc(w.label || "")}"></div>
+      <div><label>Group</label><input id="f-group" value="${esc(w.group || "")}" placeholder="default"></div>
+    </div>
+    <label><input type="checkbox" id="f-enabled" ${w.enabled ? "checked" : ""} style="width:auto"> enabled</label>
+    <label>Monitors</label>
+    <div class="checks">
+      ${["hijack", "visibility", "newprefix", "rpki", "path_neighbors"].map((k) => `
+        <label><input type="checkbox" class="f-mon" data-k="${k}" ${m[k] ? "checked" : ""}> ${k}</label>`).join("")}
+    </div>
+    <label>AS-path regex (optional)</label>
+    <input id="f-pathre" value="${esc(m.path_match || "")}" placeholder="e.g. 13335$|3549 3356">
+  `, async () => {
+    const monitors = {};
+    $$(".f-mon").forEach((c) => (monitors[c.dataset.k] = c.checked));
+    const pathre = $("#f-pathre").value.trim();
+    monitors.path_match = pathre || null;
+    const body = {
+      prefix: $("#f-prefix").value.trim(),
+      asn: $("#f-asn").value.trim() ? parseInt($("#f-asn").value, 10) : null,
+      label: $("#f-label").value.trim() || null,
+      group: $("#f-group").value.trim() || null,
+      enabled: $("#f-enabled").checked,
+      monitors,
+    };
+    if (isNew) await api("/watches", { method: "POST", body });
+    else await api(`/watches/${w.id}`, { method: "PUT", body });
+    toast("watch saved"); done();
+  });
+}
+
+/* ---------- alerts ---------- */
+pages.alerts = async (main) => {
+  main.innerHTML = `
+    <div class="toolbar">
+      <select id="a-state"><option value="">all states</option>
+        <option value="open" selected>open</option><option value="acked">acked</option>
+        <option value="silenced">silenced</option><option value="resolved">resolved</option></select>
+      <select id="a-kind"><option value="">all kinds</option>
+        ${["hijack","visibility","newprefix","rpki","roa","path","misconfiguration"].map((k) => `<option>${k}</option>`).join("")}</select>
+      <input type="search" id="a-prefix" placeholder="prefix filter">
+      <span class="spacer"></span>
+      <button class="ghost" id="a-refresh">refresh</button>
+    </div>
+    <div class="card"><table id="a-table">
+      <tr><th>Time</th><th>Sev</th><th>Kind</th><th>Summary</th><th>Prefix</th><th>Count</th><th>State</th><th></th></tr>
+    </table></div>`;
+  const load = async () => {
+    const p = new URLSearchParams();
+    const st = $("#a-state").value, kd = $("#a-kind").value, pf = $("#a-prefix").value.trim();
+    if (st) p.set("state", st); if (kd) p.set("kind", kd); if (pf) p.set("prefix", pf);
+    p.set("limit", "300");
+    const d = await api(`/alerts?${p}`).catch(() => ({ alerts: [] }));
+    const rows = (d.alerts || []).sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity] || b.id - a.id);
+    $("#a-table").innerHTML =
+      `<tr><th>Time</th><th>Sev</th><th>Kind</th><th>Summary</th><th>Prefix</th><th>Count</th><th>State</th><th></th></tr>` +
+      rows.map((a) => `<tr>
+        <td class="sub">${ago(a.last_seen)}</td>
+        <td>${severityChip(a.severity)}</td>
+        <td><span class="chip kind">${esc(a.kind)}</span></td>
+        <td style="max-width:420px">${esc(a.summary)}
+          <div class="sub mono" style="font-size:11px">${esc(JSON.stringify(a.detail).slice(0, 140))}</div></td>
+        <td class="mono">${esc(a.prefix || "-")}</td>
+        <td class="mono">${a.count}</td>
+        <td>${stateChip(a.state)}</td>
+        <td style="white-space:nowrap">
+          ${a.state === "open" ? `<button class="ghost small" data-ack="${a.id}">ack</button>` : ""}
+          ${a.state !== "resolved" ? `<button class="ghost small" data-res="${a.id}">resolve</button>` : ""}
+        </td></tr>`).join("");
+    $$("#a-table [data-ack]").forEach((b) => (b.onclick = () => setAlert(b.dataset.ack, "acked")));
+    $$("#a-table [data-res]").forEach((b) => (b.onclick = () => setAlert(b.dataset.res, "resolved")));
+  };
+  $("#a-refresh").onclick = load;
+  for (const id of ["a-state", "a-kind"]) $("#" + id).onchange = load;
+  $("#a-prefix").oninput = debounce(load, 350);
+  await load();
+};
+
+async function setAlert(id, state) {
+  try {
+    await api(`/alerts/${id}/state`, { method: "POST", body: { state } });
+    toast(`alert ${state}`); route();
+  } catch (e) { toast(e.message, true); }
+}
+function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
+
+/* ---------- monitors ---------- */
+pages.monitors = async (main) => {
+  main.innerHTML = `
+    <div class="toolbar"><button id="m-add">+ Add monitor</button></div>
+    <div class="card"><table id="m-table">
+      <tr><th>Name</th><th>Kind</th><th>Channel</th><th>Enabled</th><th>Params</th><th></th></tr>
+    </table></div>`;
+  $("#m-add").onclick = () => monitorForm(null, () => route());
+  const d = await api("/monitors").catch(() => ({ monitors: [] }));
+  $("#m-table").innerHTML += (d.monitors || []).map((m) => `<tr>
+    <td>${esc(m.name)}</td><td><span class="chip kind">${esc(m.kind)}</span></td>
+    <td>${esc(m.channel)}</td>
+    <td>${m.enabled ? '<span style="color:var(--ok)">on</span>' : '<span class="sub">off</span>'}</td>
+    <td class="mono sub" style="font-size:11px">${esc(JSON.stringify(m.params))}</td>
+    <td><button class="danger small" data-del="${m.id}">del</button></td></tr>`).join("");
+  $$("#m-table [data-del]").forEach((b) => (b.onclick = async () => {
+    if (!confirm("Delete monitor?")) return;
+    try { await api(`/monitors/${b.dataset.del}`, { method: "DELETE" }); route(); }
+    catch (e) { toast(e.message, true); }
+  }));
+};
+
+function monitorForm(m, done) {
+  const isNew = !m;
+  m = m || { name: "", kind: "hijack", channel: "default", enabled: true, params: {} };
+  openModal(isNew ? "Add monitor" : `Edit ${m.name}`, `
+    <div class="form-row">
+      <div><label>Name</label><input id="f-name" value="${esc(m.name)}"></div>
+      <div><label>Kind</label>
+        <select id="f-kind">${["hijack","visibility","newprefix","rpki","path_neighbors","asn","roa"].map((k) =>
+          `<option ${m.kind === k ? "selected" : ""}>${k}</option>`).join("")}</select></div>
+    </div>
+    <div class="form-row">
+      <div><label>Channel</label><input id="f-channel" value="${esc(m.channel || "default")}"></div>
+      <div><label>&nbsp;</label><label style="color:var(--text)"><input type="checkbox" id="f-enabled" ${m.enabled ? "checked" : ""} style="width:auto"> enabled</label></div>
+    </div>
+    <label>Params (JSON)</label>
+    <textarea id="f-params" rows="5" class="mono">${esc(JSON.stringify(m.params || {}, null, 2))}</textarea>
+    <div class="sub">hijack: threshold_min_peers; visibility: threshold_min_peers,
+      resolve_min_peers, confirm_seconds, interval_seconds; rpki: check_uncovered;
+      asn: asns[] or asn; path_neighbors: threshold_min_peers</div>
+  `, async () => {
+    let params;
+    try { params = JSON.parse($("#f-params").value || "{}"); }
+    catch { throw new Error("params must be valid JSON"); }
+    const body = {
+      name: $("#f-name").value.trim(), kind: $("#f-kind").value,
+      channel: $("#f-channel").value.trim() || "default",
+      enabled: $("#f-enabled").checked, params,
+    };
+    if (isNew) await api("/monitors", { method: "POST", body });
+    else await api(`/monitors/${m.id}`, { method: "PUT", body });
+    toast("monitor saved"); done();
+  });
+}
+
+/* ---------- lookup ---------- */
+pages.lookup = async (main) => {
+  main.innerHTML = `
+    <div class="toolbar">
+      <input type="search" id="l-pfx" placeholder="prefix e.g. 1.1.1.0/24" style="min-width:280px">
+      <button id="l-go">Lookup</button>
+      <input type="search" id="l-asn" placeholder="ASN e.g. 13335" style="min-width:160px">
+      <button class="ghost" id="l-asn-go">ASN</button>
+    </div>
+    <div id="l-out"></div>`;
+  const go = async () => {
+    const p = $("#l-pfx").value.trim();
+    if (!p) return;
+    const out = $("#l-out");
+    out.innerHTML = `<div class="card sub">loading...</div>`;
+    const [st, rov, irr] = await Promise.all([
+      api(`/prefix/${encodeURIComponent(p)}/state`).catch(() => null),
+      api(`/irrd/rov?prefix=${encodeURIComponent(p)}&asn=${encodeURIComponent($("#l-asn").value.trim() || "0")}`).catch(() => null),
+      api(`/irrd/route?prefix=${encodeURIComponent(p)}`).catch(() => null),
+    ]);
+    out.innerHTML = `
+      <div class="grid cols-2">
+        <div class="card"><h3>Observed state</h3>
+          ${st ? `<div class="kv">
+            <dt>prefix</dt><dd>${esc(st.prefix)}</dd>
+            <dt>peers</dt><dd>${st.peers}</dd>
+            <dt>origins</dt><dd>${Object.entries(st.origins || {}).map(([a, n]) => `AS${a} (${n})`).join(", ") || "-"}</dd>
+            <dt>roas</dt><dd>${st.roa_count}</dd></div>
+          <h3 style="margin-top:14px">Paths (sample)</h3>
+          <table>${(st.paths || []).slice(0, 25).map((pp) => `<tr>
+            <td class="mono sub">${esc(pp.peer)}</td><td class="mono">${esc(pp.path)}</td></tr>`).join("")}</table>`
+          : `<div class="sub">no live state (prefix not tracked)</div>`}
+        </div>
+        <div class="card"><h3>IRR route objects</h3>
+          ${irr?.routes?.length ? `<table><tr><th>Source</th><th>Prefix</th><th>Origin</th><th>Class</th></tr>` +
+            irr.routes.slice(0, 40).map((r) => `<tr><td>${esc(r.source)}</td>
+              <td class="mono">${esc(r.prefix)}</td><td class="mono">AS${r.origin_asn ?? "?"}</td>
+              <td>${esc(r.class)}</td></tr>`).join("") + `</table>`
+            : `<div class="sub">none found${irr ? "" : " (irrd3 unreachable)"}</div>`}
+        </div>
+      </div>`;
+  };
+  $("#l-go").onclick = go;
+  $("#l-pfx").onkeydown = (e) => e.key === "Enter" && go();
+  $("#l-asn-go").onclick = async () => {
+    const a = $("#l-asn").value.trim();
+    if (!a) return;
+    const d = await api(`/irrd/bgp/asn?asn=${encodeURIComponent(a)}`).catch(() => null);
+    openModal(`AS${a} observed BGP`, `<pre class="mono" style="font-size:11px;white-space:pre-wrap">${
+      esc(JSON.stringify(d, null, 2).slice(0, 6000))}</pre>`, async () => {});
+  };
+};
+
+/* ---------- settings ---------- */
+pages.settings = async (main) => {
+  const [stats, keys, layouts] = await Promise.all([
+    api("/stats").catch(() => null),
+    state.user ? api("/keys").catch(() => ({ keys: [] })) : Promise.resolve({ keys: [] }),
+    api("/layouts").catch(() => ({ layouts: [] })),
+  ]);
+  main.innerHTML = `
+    <div class="grid cols-2">
+      <div class="card"><h3>Engine</h3>
+        <dl class="kv">
+          <dt>version</dt><dd>${esc(stats?.started_at ? "running" : "-")}</dd>
+          <dt>uptime</dt><dd>${fmtUptime(stats?.uptime_secs || 0)}</dd>
+          <dt>tracked prefixes</dt><dd>${stats?.prefixes_tracked ?? "-"}</dd>
+          <dt>updates/s</dt><dd>${(stats?.updates_per_sec || 0).toFixed(1)}</dd>
+          <dt>sources</dt><dd>${(stats?.sources || []).map((s) => `${esc(s.name)}:${s.connected ? "up" : "down"}`).join(", ") || "-"}</dd>
+        </dl></div>
+      <div class="card"><h3>Account</h3><div id="acct"></div></div>
+      <div class="card"><h3>Theme</h3>
+        <label>Preset</label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${Object.keys(THEMES).map((t) => `<button class="ghost small" data-theme="${t}">${t}</button>`).join("")}
+        </div>
+        <label>Custom CSS variables</label>
+        <div class="form-row">
+          <div><label>Accent</label><input type="color" id="th-accent" value="${state.theme.accent || "#38bdf8"}"></div>
+          <div><label>Background</label><input type="color" id="th-bg" value="${state.theme.bg || "#0b1220"}"></div>
+        </div>
+        <div style="margin-top:10px"><button class="ghost small" id="th-reset">Reset theme</button></div>
+      </div>
+      <div class="card"><h3>API keys</h3><div id="keys"></div></div>
+      <div class="card"><h3>Saved layouts</h3><div id="layouts"></div></div>
+    </div>`;
+
+  // account
+  const acct = $("#acct");
+  if (state.user) {
+    acct.innerHTML = `
+      <dl class="kv"><dt>user</dt><dd>${esc(state.user.username)} (${esc(state.user.role)})</dd></dl>
+      <div style="margin-top:10px"><button class="ghost small" id="logout">Log out</button></div>`;
+    $("#logout").onclick = async () => {
+      await api("/auth/logout", { method: "POST", body: "{}" }).catch(() => {});
+      state.user = null; renderUserBox(); route();
+    };
+  } else {
+    acct.innerHTML = `
+      <div class="sub">Not logged in. Writes require auth; reads are open.</div>
+      <div id="login-form" style="margin-top:10px">
+        <div class="form-row">
+          <div><label>Username</label><input id="lu"></div>
+          <div><label>Password</label><input id="lp" type="password"></div>
+        </div>
+        <div style="margin-top:8px"><button id="li">Log in</button></div>
+      </div>
+      <div class="sub" style="margin-top:10px">First run? Create admin via
+        <code>POST /api/auth/bootstrap</code>.</div>`;
+    $("#li").onclick = async () => {
+      try {
+        const d = await api("/auth/login", { method: "POST",
+          body: { username: $("#lu").value, password: $("#lp").value } });
+        state.user = d.user; renderUserBox(); toast("logged in"); route();
+      } catch (e) { toast(e.message, true); }
+    };
+  }
+
+  // theme presets
+  $$("[data-theme]").forEach((b) => (b.onclick = () => {
+    state.theme = { ...THEMES[b.dataset.theme] }; applyTheme(); route();
+  }));
+  $("#th-accent").oninput = (e) => { state.theme.accent = e.target.value; applyTheme(); };
+  $("#th-bg").oninput = (e) => { state.theme.bg = e.target.value; applyTheme(); };
+  $("#th-reset").onclick = () => { state.theme = {}; applyTheme(); route(); };
+
+  // keys
+  const kEl = $("#keys");
+  if (state.user) {
+    kEl.innerHTML = (keys.keys || []).map(([k, name]) =>
+      `<div class="feed-item" style="display:flex;justify-content:space-between">
+        <span class="mono">${esc(name)} <span class="sub">${esc(k.slice(0, 12))}…</span></span>
+        <button class="danger small" data-kdel="${esc(k)}">revoke</button></div>`).join("") +
+      `<div style="margin-top:10px"><button class="ghost small" id="k-new">+ New API key</button></div>`;
+    $("#k-new").onclick = async () => {
+      const d = await api("/keys", { method: "POST", body: { name: "key-" + Date.now() } });
+      toast(`API key: ${d.key} (copy now, shown once)`, false);
+      navigator.clipboard?.writeText(d.key).catch(() => {});
+      route();
+    };
+    $$("#keys [data-kdel]").forEach((b) => (b.onclick = async () => {
+      await api(`/keys/${encodeURIComponent(b.dataset.kdel)}`, { method: "DELETE" }).catch((e) => toast(e.message, true));
+      route();
+    }));
+  } else kEl.innerHTML = `<div class="sub">log in to manage keys</div>`;
+
+  // layouts
+  const lEl = $("#layouts");
+  lEl.innerHTML = (layouts.layouts || []).map(([name, data]) =>
+    `<div class="feed-item" style="display:flex;justify-content:space-between">
+      <span class="mono">${esc(name)}</span>
+      <span><button class="ghost small" data-lget="${esc(name)}">load</button>
+      <button class="danger small" data-ldel="${esc(name)}">del</button></span></div>`).join("") ||
+    `<div class="sub">none saved</div>`;
+  const saveLayout = async () => {
+    const name = prompt("Layout name:");
+    if (!name) return;
+    const data = { theme: state.theme, widgets: $("#main").dataset.widgets || [] };
+    try { await api(`/layouts/${encodeURIComponent(name)}`, { method: "PUT", body: data }); toast("layout saved"); route(); }
+    catch (e) { toast(e.message, true); }
+  };
+  lEl.innerHTML += `<div style="margin-top:8px"><button class="ghost small" id="l-save">Save current as layout</button></div>`;
+  $("#l-save").onclick = saveLayout;
+  $$("#layouts [data-lget]").forEach((b) => (b.onclick = async () => {
+    const d = await api(`/layouts/${encodeURIComponent(b.dataset.lget)}`).catch(() => null);
+    if (d?.theme) { state.theme = d.theme; applyTheme(); toast("layout loaded"); route(); }
+  }));
+  $$("#layouts [data-ldel]").forEach((b) => (b.onclick = async () => {
+    await api(`/layouts/${encodeURIComponent(b.dataset.ldel)}`, { method: "DELETE" }).catch(() => {});
+    route();
+  }));
+};
+
+/* ---------------- router / ws ---------------- */
+function route() {
+  const hash = location.hash.replace(/^#\/?/, "") || "dash";
+  state.route = hash.split("?")[0];
+  $$("#nav a").forEach((a) => a.classList.toggle("active",
+    a.dataset.route === state.route));
+  const main = $("#main");
+  (pages[state.route] || pages.dash)(main).catch((e) => {
+    main.innerHTML = `<div class="card">error: ${esc(e.message)}</div>`;
+  });
+}
+
+function renderUserBox() {
+  $("#userbox").innerHTML = state.user
+    ? `<span>${esc(state.user.username)}</span>`
+    : `<button class="ghost small" id="ub-login">log in</button>`;
+  const b = $("#ub-login");
+  if (b) b.onclick = () => { location.hash = "#/settings"; };
+}
+
+function connectWs() {
+  try { state.ws?.close(); } catch {}
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/api/ws/events`);
+  state.ws = ws;
+  ws.onopen = () => { $("#conn").className = "conn ok"; $("#conn-label").textContent = "live"; };
+  ws.onclose = () => {
+    $("#conn").className = "conn bad"; $("#conn-label").textContent = "reconnecting";
+    setTimeout(connectWs, 3000);
+  };
+  ws.onerror = () => ws.close();
+  ws.onmessage = (m) => {
+    let ev; try { ev = JSON.parse(m.data); } catch { return; }
+    if (ev.type === "stats") { state.stats = ev; onStats(ev); }
+    else if (ev.type === "alert") { onAlert(ev.alert); }
+    else if (ev.type === "alert_update") { onAlertUpdate(ev); }
+    else if (ev.type === "source") { renderSources(); }
+    else if (ev.type === "lagged") { /* ignore */ }
+  };
+}
+
+function onStats(st) {
+  renderStats();
+  renderSources();
+}
+function onAlert(a) {
+  // prepend to open feed if on dashboard
+  const feed = $("#feed");
+  if (feed && state.route === "dash") {
+    const div = document.createElement("div");
+    div.innerHTML = alertRow(a);
+    feed.prepend(div.firstElementChild);
+    while (feed.children.length > 25) feed.lastElementChild.remove();
+  }
+  refreshBadge();
+  if (state.route === "alerts") route();
+}
+function onAlertUpdate() { refreshBadge(); if (state.route === "alerts") route(); }
+
+/* ---------------- boot ---------------- */
+async function boot() {
+  applyTheme();
+  renderUserBox();
+  try { const d = await api("/auth/me"); state.user = d.user; } catch {}
+  renderUserBox();
+  connectWs();
+  refreshBadge();
+  window.addEventListener("hashchange", route);
+  route();
+}
+boot();

@@ -1,0 +1,112 @@
+# xBGPMon
+
+A fast, self-hosted BGP monitoring service with a live, customizable
+dashboard. Inspired by
+[bgpalerter](https://github.com/nttgin/bgpalerter), rebuilt in Rust on
+top of the [irrd3.net](https://irrd3.net) ecosystem: real-time BGP
+updates, RTR-synced RPKI (ROA/ASPA), IRR route-object lookups, and
+observed-BGP data -- all behind a pluggable source layer and a
+single-binary HTTP+WebSocket API.
+
+## Features
+
+- **Pluggable BGP sources** (`BgpSource` connectors, normalized into one
+  event stream):
+  - `ris_live` -- RIPE RIS Live websocket, real-time UPDATE stream with
+    per-prefix server-side subscriptions (dynamic as watches change)
+  - `mrt_dump` -- periodic MRT TABLE_DUMP_V2 RIB snapshots (RouteViews /
+    RIS archives)
+  - `irrd3_feed` -- polls an IRRd3 instance's observed-BGP API
+    (`/api/bgp/prefix`) for watched prefixes; snapshot-resolution
+    coverage of collectors you don't subscribe to live
+- **Monitors** (per-watch flags + configurable instances):
+  - `hijack` -- unexpected origin ASN above a peer threshold
+  - `visibility` -- watched prefix losing peer coverage (confirm +
+    hysteresis + auto-resolve)
+  - `newprefix` -- first-seen (prefix, origin) announcements
+  - `rpki` -- RFC 6483 invalid / uncovered announcements via live RTR
+  - `roa` -- ROA-set diffs affecting watched prefixes
+  - `path` -- AS-path regex match and new upstream-neighbor detection
+  - `misconfiguration` (asn monitor) -- monitored ASNs announcing
+    prefixes with no covering IRR route object (`/api/route`)
+- **Alert pipeline**: dedup keys, severity, ack/silence/resolve,
+  fade-off, periodic re-notification, WebSocket push, SQLite history.
+- **Web dashboard**: overview stats, watch CRUD, alert feed with
+  filters, monitor management, prefix/ASN lookup, IRR enrichment
+  panels, theme editor, per-user widget layouts (REST + WS, no build
+  step -- vanilla JS SPA).
+- **Auth**: argon2 password users, session cookies, API keys; reads
+  open, writes authenticated; first-run bootstrap endpoint.
+- **IRRd3 integration**: `/api/rov`, `/api/route`, `/api/whois`,
+  `/api/bgp/*`, `/api/roas`, `/api/trust`, `/api/member-of`,
+  `/api/set-expansion` proxied through the API for the UI.
+
+## Quick start
+
+```bash
+cp xbgpmon.toml.example xbgpmon.toml   # adjust as needed
+cargo build --release
+./target/release/xbgpmon --config xbgpmon.toml
+# open http://127.0.0.1:8080
+```
+
+First run: create the admin user (only needed once):
+
+```bash
+curl -X POST localhost:8080/api/auth/bootstrap \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"a-strong-password"}'
+```
+
+Then log in via the UI or `POST /api/auth/login`.
+
+Environment overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`,
+`XBGPMON_IRRD3_URL`, `XBGPMON_RTR_ADDR`.
+
+## Configuration
+
+See `xbgpmon.toml.example`. Key knobs:
+
+- `sources[]` -- one or more BGP feeds (see file for per-kind params)
+- `irrd3_url` / `rtr_addr` -- enrichment endpoints (defaults target
+  irrd3.net)
+- `fadeoff_secs`, `notify_interval_secs` -- alert throttling
+- `bootstrap_admin_token` -- optional token gating first-run bootstrap
+
+## Monitor semantics (vs bgpalerter)
+
+| bgpalerter | xBGPMon |
+|---|---|
+| monitors.yml prefixes+monitors | `watches` rows with per-kind flags |
+| thresholdMinPeers | `threshold_min_peers` monitor param |
+| fadeOffSeconds / notificationIntervalSeconds | `fadeoff_secs` / `notify_interval_secs` |
+| connectorRIS | `ris_live` source |
+| connectorRISBeacons | beacon prefix filter in `ris_live` |
+| monitorHijack | `hijack` watch flag |
+| monitorVisibility | `visibility` watch flag (+ confirm/hysteresis) |
+| monitorNewPrefix | `newprefix` watch flag |
+| monitorAS | `asn` monitor instance (`asns[]`) |
+| monitorPath / path-neighbors | `path_match` / `path_neighbors` watch flags |
+| monitorRPIC/RPKI | `rpki` watch flag over live RTR ROA set |
+| monitorROAS | `roa` monitor instance (periodic ROA diff) |
+
+## Development
+
+```bash
+cargo test --workspace     # unit tests
+cargo run --bin xbgpmon    # dev server on 127.0.0.1:8080
+```
+
+Layout: `crates/{pfx,core,store,stream,enrich,engine,api,xbgpmon}`,
+`ui/` (static SPA served by the API crate).
+
+## Docker
+
+```bash
+docker build -t xbgpmon .
+docker run -p 8080:8080 -v xbgpmon-data:/app/data xbgpmon
+```
+
+## License
+
+MIT

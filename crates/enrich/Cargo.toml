@@ -1,0 +1,20 @@
+[package]
+name = "xbgpmon-enrich"
+description = "IRRd3/RPKI enrichment clients for xBGPMon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xbgpmon-core.workspace = true
+xbgpmon-pfx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+async-trait.workspace = true
+dashmap = "6"
+anyhow.workspace = true
+chrono.workspace = true

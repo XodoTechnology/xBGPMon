@@ -1,0 +1,8 @@
+[package]
+name = "xbgpmon-pfx"
+description = "Prefix/address math for xBGPMon (vendored from irrdb3 irrpfx)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
