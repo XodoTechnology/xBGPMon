@@ -1230,4 +1230,38 @@ mod tests {
         let other = on_event(&c3, &ev(vec![64512, 64497], Some(64512)), &[1]).await;
         assert!(other.iter().all(|a| a.kind != "aspa"));
     }
+
+    #[test]
+    fn setmem_signatures() {
+        // Shapes verified against live irrd3.net responses.
+        let memberof = serde_json::json!({
+            "kind": "member-of",
+            "sets": {
+                "AFRINIC": {"as-set": [{"pk": "AS-FOO", "member_kind": "asn"}]},
+                "RADB": {"route-set": [{"pk": "RS-BAR"}]}
+            },
+            "autnums": [{"pk": "AS13335", "source": "RIPE"}]
+        });
+        let sig = memberof_signature(&memberof);
+        assert!(sig.contains("AFRINIC:as-set:AS-FOO"));
+        assert!(sig.contains("RADB:route-set:RS-BAR"));
+        assert!(sig.contains("RIPE:aut-num:AS13335"));
+        assert_eq!(sig.len(), 3);
+
+        let expansion = serde_json::json!({
+            "rows": [
+                {"source": "ARIN", "members": ["AS13335:AS-CF", "AS174"]},
+                {"source": "RIPE", "members": ["AS2914"]}
+            ]
+        });
+        let sig = expansion_signature(&expansion);
+        assert!(sig.contains("ARIN:AS13335:AS-CF"));
+        assert!(sig.contains("ARIN:AS174"));
+        assert!(sig.contains("RIPE:AS2914"));
+        assert_eq!(sig.len(), 3);
+
+        // missing/odd fields degrade to empty, never panic
+        assert!(memberof_signature(&serde_json::json!({})).is_empty());
+        assert!(expansion_signature(&serde_json::json!({"rows": "x"})).is_empty());
+    }
 }
