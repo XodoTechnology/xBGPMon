@@ -53,6 +53,7 @@ pub async fn stats(State(s): State<AppState>) -> Json<EngineStats> {
 pub async fn version_info(State(s): State<AppState>) -> Response {
     let mut out = json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": env!("XBM_GIT_SHA"),
         "repo": s.cfg.update_repo,
     });
     if let Some(repo) = s.cfg.update_repo.as_deref().filter(|r| !r.is_empty()) {
@@ -960,6 +961,176 @@ pub async fn bootstrap(
     let hash = Store::hash_password(&b.password);
     match s.store.create_user(&b.username, &hash, "admin") {
         Ok(id) => (StatusCode::CREATED, Json(json!({"id": id}))).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasswordBody {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+/// Self-service password change. Any authenticated user (including
+/// read-only "user" role) may change their own password.
+pub async fn change_password(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<PasswordBody>,
+) -> Response {
+    let user = match require_user(&s, &headers) { Ok(u) => u, Err(r) => return r };
+    if b.new_password.len() < 8 {
+        return bad_request("new password must be >= 8 chars");
+    }
+    let ok = s
+        .store
+        .get_user(user.id)
+        .ok()
+        .flatten()
+        .map(|u| Store::verify_password(&u.pass_hash, &b.current_password))
+        .unwrap_or(false);
+    if !ok {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "current password incorrect"}))).into_response();
+    }
+    let hash = Store::hash_password(&b.new_password);
+    match s.store.set_user_password(user.id, &hash) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+fn require_admin(s: &AppState, headers: &HeaderMap) -> Result<User, Response> {
+    let u = require_user(s, headers)?;
+    if u.role == "admin" {
+        Ok(u)
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "admin role required"})),
+        )
+            .into_response())
+    }
+}
+
+// ---------- users (admin) ----------
+
+pub async fn list_users(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&s, &headers) { return r; }
+    match s.store.list_users() {
+        Ok(users) => Json(json!({
+            "users": users.iter().map(|u| json!({
+                "id": u.id, "username": u.username, "role": u.role,
+                "created_at": u.created_at, "last_login": u.last_login,
+            })).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(e) => err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct UserBody {
+    pub username: String,
+    pub password: Option<String>,
+    pub role: Option<String>,
+}
+
+pub async fn create_user(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<UserBody>,
+) -> Response {
+    if let Err(r) = require_admin(&s, &headers) { return r; }
+    let username = b.username.trim();
+    if username.is_empty() {
+        return bad_request("username required");
+    }
+    let role = b.role.as_deref().unwrap_or("user");
+    if !matches!(role, "admin" | "user") {
+        return bad_request("role must be admin or user");
+    }
+    let password = b.password.clone().unwrap_or_default();
+    if password.len() < 8 {
+        return bad_request("password >= 8 chars required");
+    }
+    if s.store.get_user_by_name(username).ok().flatten().is_some() {
+        return (StatusCode::CONFLICT, Json(json!({"error": "username taken"}))).into_response();
+    }
+    let hash = Store::hash_password(&password);
+    match s.store.create_user(username, &hash, role) {
+        Ok(id) => (StatusCode::CREATED, Json(json!({"id": id}))).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct UserPatch {
+    pub role: Option<String>,
+    pub password: Option<String>,
+}
+
+pub async fn update_user(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(b): Json<UserPatch>,
+) -> Response {
+    let me = match require_admin(&s, &headers) { Ok(u) => u, Err(r) => return r };
+    match s.store.get_user(id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found("user"),
+        Err(e) => return err(e),
+    }
+    // never let the last admin demote themselves
+    if id == me.id && b.role.as_deref() == Some("user") {
+        let admins = s.store.list_users().map(|v| {
+            v.iter().filter(|u| u.role == "admin").count()
+        }).unwrap_or(0);
+        if admins <= 1 {
+            return (StatusCode::CONFLICT, Json(json!({"error": "cannot demote the last admin"}))).into_response();
+        }
+    }
+    if let Some(role) = &b.role {
+        if !matches!(role.as_str(), "admin" | "user") {
+            return bad_request("role must be admin or user");
+        }
+        if let Err(e) = s.store.set_user_role(id, role) { return err(e); }
+    }
+    if let Some(pw) = &b.password {
+        if pw.len() < 8 {
+            return bad_request("password >= 8 chars");
+        }
+        let hash = Store::hash_password(pw);
+        if let Err(e) = s.store.set_user_password(id, &hash) { return err(e); }
+    }
+    Json(json!({"ok": true})).into_response()
+}
+
+pub async fn delete_user(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let me = match require_admin(&s, &headers) { Ok(u) => u, Err(r) => return r };
+    if id == me.id {
+        return (StatusCode::CONFLICT, Json(json!({"error": "cannot delete yourself"}))).into_response();
+    }
+    let target = match s.store.get_user(id) {
+        Ok(Some(u)) => u,
+        Ok(None) => return not_found("user"),
+        Err(e) => return err(e),
+    };
+    if target.role == "admin" {
+        let admins = s.store.list_users().map(|v| {
+            v.iter().filter(|u| u.role == "admin").count()
+        }).unwrap_or(0);
+        if admins <= 1 {
+            return (StatusCode::CONFLICT, Json(json!({"error": "cannot delete the last admin"}))).into_response();
+        }
+    }
+    match s.store.delete_user(id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found("user"),
         Err(e) => err(e),
     }
 }

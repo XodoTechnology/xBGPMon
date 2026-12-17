@@ -87,7 +87,9 @@ fn is_public(method: &axum::http::Method, path: &str, require_auth: bool) -> boo
 /// Mutation/read guard. With require_auth=false (default) reads are
 /// open and only mutations need a user; with require_auth=true every
 /// non-public route -- GETs and the events WebSocket included --
-/// needs a session cookie or Bearer credential.
+/// needs a session cookie or Bearer credential. Non-admin users are
+/// read-only: mutations 403 except self-service endpoints (own
+/// password, own API keys).
 pub async fn auth_middleware(
     State(state): State<AppState>,
     req: Request,
@@ -99,13 +101,35 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
     let headers = req.headers().clone();
-    if current_user(&state, &headers).is_some() {
-        next.run(req).await
-    } else {
-        (
+    match current_user(&state, &headers) {
+        Some(u) => {
+            let mutation = !matches!(
+                method,
+                axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+            );
+            // paths arrive with the /api nest prefix stripped; match
+            // both forms defensively like is_public does
+            let self_service = path == "/auth/password"
+                || path == "/api/auth/password"
+                || path == "/auth/logout"
+                || path == "/api/auth/logout"
+                || path == "/keys"
+                || path == "/api/keys"
+                || path.starts_with("/keys/")
+                || path.starts_with("/api/keys/");
+            if mutation && u.role != "admin" && !self_service {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "admin role required for changes"})),
+                )
+                    .into_response();
+            }
+            next.run(req).await
+        }
+        None => (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "authentication required"})),
         )
-            .into_response()
+            .into_response(),
     }
 }

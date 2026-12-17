@@ -231,7 +231,7 @@ fn payload(
     alert: &Alert,
     ev: NotifyEvent,
 ) -> anyhow::Result<(String, &'static str)> {
-    let text = summary_line(alert, ev);
+    let text = render_text(n, alert, ev);
     Ok(match n.format.as_str() {
         "slack" => (
             serde_json::json!({ "text": text }).to_string(),
@@ -281,6 +281,45 @@ fn payload(
             "application/json",
         ),
     })
+}
+
+/// Text body for chat-style formats. `config.template` (when set)
+/// overrides the default one-liner; supports {var} placeholders.
+fn render_text(n: &Notifier, alert: &Alert, ev: NotifyEvent) -> String {
+    if let Some(t) = n.config.get("template").and_then(|v| v.as_str()) {
+        if !t.trim().is_empty() {
+            return substitute(t, alert, ev);
+        }
+    }
+    summary_line(alert, ev)
+}
+
+/// {var} substitution for notifier templates. Unknown placeholders
+/// are left untouched so typos stay visible.
+fn substitute(tpl: &str, alert: &Alert, ev: NotifyEvent) -> String {
+    let state = match ev {
+        NotifyEvent::Resolved => "resolved".to_string(),
+        _ => format!("{:?}", alert.state).to_lowercase(),
+    };
+    let vars: [(&str, String); 12] = [
+        ("severity", alert.severity.as_str().to_string()),
+        ("kind", alert.kind.clone()),
+        ("state", state),
+        ("event", ev.as_str().to_string()),
+        ("prefix", alert.prefix.clone().unwrap_or_default()),
+        ("asn", alert.asn.map(|a| format!("AS{a}")).unwrap_or_default()),
+        ("summary", alert.summary.clone()),
+        ("count", alert.count.to_string()),
+        ("group", alert.group.clone().unwrap_or_default()),
+        ("dedup_key", alert.dedup_key.clone()),
+        ("first_seen", alert.first_seen.clone()),
+        ("last_seen", alert.last_seen.clone()),
+    ];
+    let mut out = tpl.to_string();
+    for (k, v) in vars {
+        out = out.replace(&format!("{{{k}}}"), &v);
+    }
+    out
 }
 
 fn summary_line(alert: &Alert, ev: NotifyEvent) -> String {

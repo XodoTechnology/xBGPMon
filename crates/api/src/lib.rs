@@ -4,7 +4,10 @@ pub mod auth;
 pub mod handlers;
 pub mod ws;
 
-use axum::routing::{delete, get, post};
+use axum::extract::Request;
+use axum::middleware::Next;
+use axum::response::Response;
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
@@ -93,6 +96,15 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/me", get(handlers::me))
         .route("/auth/status", get(handlers::auth_status))
         .route("/auth/bootstrap", post(handlers::bootstrap))
+        .route("/auth/password", post(handlers::change_password))
+        .route(
+            "/users",
+            get(handlers::list_users).post(handlers::create_user),
+        )
+        .route(
+            "/users/{id}",
+            put(handlers::update_user).delete(handlers::delete_user),
+        )
         .route("/keys", get(handlers::list_keys).post(handlers::create_key))
         .route("/keys/{id}", delete(handlers::delete_key))
         // widget layouts
@@ -117,9 +129,25 @@ pub fn router(state: AppState) -> Router {
             ServeDir::new(&ui_dir)
                 .not_found_service(ServeFile::new(index)),
         )
+        .layer(axum::middleware::from_fn(ui_cache_headers))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// UI assets ship `no-cache` so browsers always revalidate: a stale
+/// cached app.js would keep serving pre-auth-change code and break
+/// the login wall for everyone behind it.
+async fn ui_cache_headers(req: Request, next: Next) -> Response {
+    let is_ui = !req.uri().path().starts_with("/api");
+    let mut res = next.run(req).await;
+    if is_ui && res.status().is_success() {
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+    }
+    res
 }
 
 /// Bind and serve until SIGINT/SIGTERM, then drain gracefully.

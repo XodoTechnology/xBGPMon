@@ -876,6 +876,32 @@ impl Store {
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn set_user_password(&self, user_id: i64, pass_hash: &str) -> Result<()> {
+        let c = self.lock();
+        c.execute(
+            "UPDATE users SET pass_hash=?1 WHERE id=?2",
+            params![pass_hash, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_user_role(&self, user_id: i64, role: &str) -> Result<()> {
+        let c = self.lock();
+        c.execute("UPDATE users SET role=?1 WHERE id=?2", params![role, user_id])?;
+        Ok(())
+    }
+
+    /// Remove a user plus their sessions and API keys. Returns false
+    /// when no such user exists.
+    pub fn delete_user(&self, user_id: i64) -> Result<bool> {
+        let c = self.lock();
+        let n = c.execute("DELETE FROM sessions WHERE user_id=?1", params![user_id])?;
+        let _ = n;
+        c.execute("DELETE FROM api_keys WHERE user_id=?1", params![user_id])?;
+        let n = c.execute("DELETE FROM users WHERE id=?1", params![user_id])?;
+        Ok(n > 0)
+    }
+
     pub fn touch_login(&self, user_id: i64) -> Result<()> {
         let c = self.lock();
         c.execute(
@@ -1071,6 +1097,7 @@ pub struct User {
     pub pass_hash: String,
     pub role: String,
     pub created_at: String,
+    pub last_login: Option<String>,
 }
 
 fn user_row(r: &Row) -> rusqlite::Result<User> {
@@ -1080,6 +1107,7 @@ fn user_row(r: &Row) -> rusqlite::Result<User> {
         pass_hash: r.get("pass_hash")?,
         role: r.get("role")?,
         created_at: r.get("created_at")?,
+        last_login: r.get("last_login")?,
     })
 }
 
