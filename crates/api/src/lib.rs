@@ -92,7 +92,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/me", get(handlers::me))
         .route("/auth/bootstrap", post(handlers::bootstrap))
         .route("/keys", get(handlers::list_keys).post(handlers::create_key))
-        .route("/keys/{key}", delete(handlers::delete_key))
+        .route("/keys/{id}", delete(handlers::delete_key))
         // widget layouts
         .route(
             "/layouts/{name}",

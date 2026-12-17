@@ -15,7 +15,15 @@ use crate::auth::{self, SESSION_COOKIE, SESSION_TTL_SECS};
 use crate::AppState;
 
 fn err(e: impl std::fmt::Display) -> Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
+    let msg = e.to_string();
+    // UNIQUE violations (watch prefix, monitor/notifier name) are
+    // client conflicts, not server faults.
+    let code = if msg.contains("UNIQUE constraint failed") {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (code, Json(json!({"error": msg}))).into_response()
 }
 
 fn bad_request(msg: &str) -> Response {
@@ -869,10 +877,10 @@ pub async fn create_key(
 pub async fn delete_key(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Path(key): Path<String>,
+    Path(id): Path<i64>,
 ) -> Response {
     let user = match require_user(&s, &headers) { Ok(u) => u, Err(r) => return r };
-    match s.store.delete_api_key(&key, user.id) {
+    match s.store.delete_api_key(id, user.id) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found("key"),
         Err(e) => err(e),
@@ -886,15 +894,34 @@ pub struct LayoutQuery {
     pub user: Option<i64>,
 }
 
-fn layout_uid(s: &AppState, headers: &HeaderMap, q: Option<i64>) -> i64 {
+/// Resolve which user's layouts a request touches. `?user=` is an
+/// admin-only override: without the gate any anonymous GET could read
+/// (and any logged-in user could write) another user's layouts.
+fn layout_uid(s: &AppState, headers: &HeaderMap, q: Option<i64>) -> Result<i64, Response> {
+    let me = auth::current_user(s, headers);
     if let Some(u) = q {
-        return u;
+        return match me {
+            Some(ref mu) if mu.role == "admin" => Ok(u),
+            Some(_) => Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "admin required for ?user="})),
+            )
+                .into_response()),
+            None => Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "authentication required"})),
+            )
+                .into_response()),
+        };
     }
-    auth::current_user(s, headers).map(|u| u.id).unwrap_or(0)
+    Ok(me.map(|u| u.id).unwrap_or(0))
 }
 
 pub async fn list_layouts(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let uid = layout_uid(&s, &headers, None);
+    let uid = match layout_uid(&s, &headers, None) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
     match s.store.list_layouts(uid) {
         Ok(v) => Json(json!({"layouts": v})).into_response(),
         Err(e) => err(e),
@@ -907,7 +934,10 @@ pub async fn get_layout(
     Path(name): Path<String>,
     Query(q): Query<LayoutQuery>,
 ) -> Response {
-    let uid = layout_uid(&s, &headers, q.user);
+    let uid = match layout_uid(&s, &headers, q.user) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
     match s.store.get_layout(uid, &name) {
         Ok(Some(v)) => Json(v).into_response(),
         Ok(None) => not_found("layout"),
@@ -922,7 +952,10 @@ pub async fn put_layout(
     Query(q): Query<LayoutQuery>,
     Json(data): Json<Value>,
 ) -> Response {
-    let uid = layout_uid(&s, &headers, q.user);
+    let uid = match layout_uid(&s, &headers, q.user) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
     match s.store.put_layout(uid, &name, &data) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => err(e),
@@ -935,7 +968,10 @@ pub async fn delete_layout(
     Path(name): Path<String>,
     Query(q): Query<LayoutQuery>,
 ) -> Response {
-    let uid = layout_uid(&s, &headers, q.user);
+    let uid = match layout_uid(&s, &headers, q.user) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
     match s.store.delete_layout(uid, &name) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found("layout"),

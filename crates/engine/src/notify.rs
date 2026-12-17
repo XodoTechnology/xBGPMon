@@ -114,7 +114,8 @@ impl NotifierHub {
 
     /// Retry queued deliveries whose next_attempt has passed.
     /// Returns the number delivered this pass. Called on the engine
-    /// ticker; safe to call concurrently (rows are re-checked).
+    /// ticker; deliveries run with bounded concurrency so a batch of
+    /// dead endpoints can't stall the ticker for minutes.
     pub async fn drain_queue(&self) -> usize {
         let now = chrono::Utc::now().timestamp();
         let due = match self.store.due_webhooks(now, 50) {
@@ -125,47 +126,65 @@ impl NotifierHub {
             }
         };
         let mut delivered = 0usize;
-        for d in due {
-            // Re-read the notifier: url/secret/enabled may have changed
-            // since enqueue. Missing or disabled -> drop the delivery.
-            let n = match self.store.get_notifier(d.notifier_id) {
-                Ok(Some(n)) if n.enabled => n,
-                _ => {
-                    let _ = self.store.webhook_delivered(d.id);
-                    continue;
-                }
-            };
-            match deliver(&self.client, &n, &d.body, &d.content_type).await {
-                Ok(()) => {
-                    let _ = self.store.webhook_delivered(d.id);
+        for chunk in due.chunks(8) {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for d in chunk {
+                let hub = self.clone();
+                let d = d.clone();
+                handles.push(tokio::spawn(async move { hub.deliver_one(d).await }));
+            }
+            for h in handles {
+                if h.await.unwrap_or(false) {
                     delivered += 1;
-                }
-                Err(e) => {
-                    let attempts = d.attempts + 1;
-                    let dead = attempts as usize > RETRY_BACKOFF.len();
-                    let next = if dead {
-                        now
-                    } else {
-                        now + RETRY_BACKOFF[(attempts - 1) as usize]
-                    };
-                    if dead {
-                        tracing::warn!(
-                            "webhook #{id} to notifier {nid} dead-lettered after {attempts} attempts: {e}",
-                            id = d.id,
-                            nid = d.notifier_id
-                        );
-                    }
-                    let _ = self.store.webhook_retry(
-                        d.id,
-                        attempts,
-                        next,
-                        &e.to_string(),
-                        dead,
-                    );
                 }
             }
         }
         delivered
+    }
+
+    /// Deliver one queued webhook, updating its row on success or
+    /// scheduling the next retry. Returns true when delivered.
+    async fn deliver_one(&self, d: xbgpmon_store::WebhookDelivery) -> bool {
+        // Re-read the notifier: url/secret/enabled may have changed
+        // since enqueue. Missing or disabled -> drop the delivery.
+        let n = match self.store.get_notifier(d.notifier_id) {
+            Ok(Some(n)) if n.enabled => n,
+            _ => {
+                let _ = self.store.webhook_delivered(d.id);
+                return false;
+            }
+        };
+        let now = chrono::Utc::now().timestamp();
+        match deliver(&self.client, &n, &d.body, &d.content_type).await {
+            Ok(()) => {
+                let _ = self.store.webhook_delivered(d.id);
+                true
+            }
+            Err(e) => {
+                let attempts = d.attempts + 1;
+                let dead = attempts as usize > RETRY_BACKOFF.len();
+                let next = if dead {
+                    now
+                } else {
+                    now + RETRY_BACKOFF[(attempts - 1) as usize]
+                };
+                if dead {
+                    tracing::warn!(
+                        "webhook #{id} to notifier {nid} dead-lettered after {attempts} attempts: {e}",
+                        id = d.id,
+                        nid = d.notifier_id
+                    );
+                }
+                let _ = self.store.webhook_retry(
+                    d.id,
+                    attempts,
+                    next,
+                    &e.to_string(),
+                    dead,
+                );
+                false
+            }
+        }
     }
 
     /// Replace the active notifier list (engine reload tick).

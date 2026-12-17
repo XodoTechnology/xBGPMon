@@ -140,12 +140,16 @@ async fn poll_once(
             if matching.is_empty() {
                 continue;
             }
+            // One detail fetch per event, shared by every matching
+            // watch (previously each watch triggered its own request
+            // and a fresh HTTP client).
+            let detail = event_detail(client, base, ev).await;
             for wid in matching {
                 if raised >= MAX_ALERTS_PER_POLL {
                     capped = true;
                     break 'pages;
                 }
-                let Some(alert) = build_alert(inner, ev, &pfx, asn, wid).await else {
+                let Some(alert) = build_alert(inner, ev, &pfx, asn, wid, &detail) else {
                     continue;
                 };
                 engine.raise(alert).await;
@@ -202,23 +206,14 @@ fn op_word(op: &str) -> &'static str {
     }
 }
 
-/// Build an alert for one journal event against one watch. Fetches
-/// the event detail (before/after object text) best-effort so the
-/// alert carries what actually changed.
-async fn build_alert(
-    inner: &Arc<Inner>,
+/// Build the alert `detail` object for one journal event: journal
+/// metadata plus the before/after object text fetched once per event
+/// (best-effort; failures yield a slimmer detail).
+async fn event_detail(
+    client: &reqwest::Client,
+    base: &str,
     ev: &IrrEvent,
-    pfx: &Prefix,
-    asn: Option<u32>,
-    wid: i64,
-) -> Option<Alert> {
-    let w = inner.watches.get(&wid)?;
-    let w = w.value();
-    if !w.enabled || !w.monitors.irr {
-        return None;
-    }
-    let group = w.group.clone();
-
+) -> serde_json::Value {
     let mut detail = serde_json::json!({
         "source": ev.source,
         "op": ev.op,
@@ -228,13 +223,32 @@ async fn build_alert(
         "ts": ev.ts,
         "journal_id": ev.id,
     });
-    if let Some(obj) = fetch_event_detail(inner, ev.id).await {
+    if let Some(obj) = fetch_event_detail(client, base, ev.id).await {
         detail["before"] = serde_json::Value::String(truncate(&obj.before, 1500));
         detail["after"] = serde_json::Value::String(truncate(&obj.after, 1500));
         if let Some(ch) = obj.changed_attrs {
             detail["changed_attrs"] = ch;
         }
     }
+    detail
+}
+
+/// Build an alert for one journal event against one watch, reusing
+/// the shared `detail` object built by `event_detail`.
+fn build_alert(
+    inner: &Arc<Inner>,
+    ev: &IrrEvent,
+    pfx: &Prefix,
+    asn: Option<u32>,
+    wid: i64,
+    detail: &serde_json::Value,
+) -> Option<Alert> {
+    let w = inner.watches.get(&wid)?;
+    let w = w.value();
+    if !w.enabled || !w.monitors.irr {
+        return None;
+    }
+    let group = w.group.clone();
 
     let now = chrono::Utc::now().to_rfc3339();
     Some(Alert {
@@ -252,7 +266,7 @@ async fn build_alert(
             ev.source,
             ev.pk
         ),
-        detail,
+        detail: detail.clone(),
         group,
         dedup_key: format!("irr:{}:{}:{}", wid, ev.source, ev.id),
         first_seen: now.clone(),
@@ -276,13 +290,11 @@ struct EventDetail {
 /// GET /api/events/{id} for the object text around the change.
 /// Best-effort: failures just yield a slimmer alert. `before`/`after`
 /// are null on add/delete so they deserialize as Option.
-async fn fetch_event_detail(inner: &Arc<Inner>, id: i64) -> Option<EventDetail> {
-    let base = inner.cfg.irrd3_url.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("xbgpmon/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .ok()?;
+async fn fetch_event_detail(
+    client: &reqwest::Client,
+    base: &str,
+    id: i64,
+) -> Option<EventDetail> {
     #[derive(Deserialize)]
     struct Wrap {
         #[serde(default)]

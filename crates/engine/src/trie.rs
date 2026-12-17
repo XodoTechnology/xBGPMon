@@ -1,7 +1,6 @@
 //! Binary radix trie over prefix bits, mapping covering prefixes to
 //! watch ids. Two arenas (v4/v6) inside one struct.
 
-use std::collections::HashSet;
 use xbgpmon_core::Prefix;
 
 const NONE: u32 = u32::MAX;
@@ -125,14 +124,11 @@ impl WatchTrie {
     }
 
     /// All watch ids whose prefix covers `p` (equal or less-specific).
+    /// No dedup set: a watch id lives at exactly one trie node (its
+    /// own prefix), and `insert` already guards per-node duplicates.
     pub fn covering(&self, p: &Prefix) -> Vec<i64> {
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        self.trie_ref(p.afi).collect(p.afi, &p.start, p.len, |id| {
-            if seen.insert(id) {
-                out.push(id);
-            }
-        });
+        self.trie_ref(p.afi).collect(p.afi, &p.start, p.len, |id| out.push(id));
         out
     }
 }

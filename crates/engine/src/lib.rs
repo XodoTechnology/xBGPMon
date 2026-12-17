@@ -199,7 +199,7 @@ impl Engine {
         // initial monitor params (sync context: params lock is a
         // tokio RwLock, so defer the write to first tick if needed --
         // try_write almost always succeeds here)
-        let params = monitors::MonitorParams::from_instances(&monitors);
+        let params = Arc::new(monitors::MonitorParams::from_instances(&monitors));
         match inner.state.params.try_write() {
             Ok(mut g) => *g = params,
             Err(_) => {
@@ -277,13 +277,16 @@ impl Engine {
     /// and republishes the prefix feed.
     pub async fn upsert_watch(&self, mut w: Watch) -> anyhow::Result<i64> {
         let id = self.inner.store.upsert_watch(&mut w)?;
-        // Drop the stale trie entry for this watch id. Looking up by id
-        // (rather than by the request's id field) also covers the
-        // prefix-upsert path where w.id was 0 on entry: without this a
-        // disabled watch stayed subscribed.
-        if let Some(old) = self.inner.watches.get(&id) {
-            if let Some(p) = old.value().pfx {
-                self.inner.trie.write().await.remove(&p, id);
+        // Snapshot the previous in-memory watch (if any) before
+        // mutating the trie. Keying off the RETURNED id covers both
+        // the id-update path and the prefix-upsert path where w.id
+        // was 0 on entry.
+        let old = self.inner.watches.get(&id).map(|e| e.value().clone());
+        if let Some(old) = &old {
+            if let Some(p) = old.pfx {
+                if Some(p) != w.pfx {
+                    self.inner.trie.write().await.remove(&p, id);
+                }
             }
         }
         if w.enabled {
@@ -291,9 +294,23 @@ impl Engine {
                 self.inner.trie.write().await.insert(&p, id);
             }
         }
+        // maybe_untrack self-checks trie coverage, so it is safe to
+        // call on every update: same-prefix enables no-op, disables
+        // and prefix moves drop ghost RIB state when uncovered.
+        if let Some(p) = old.and_then(|o| o.pfx) {
+            self.maybe_untrack(p).await;
+        }
         self.inner.watches.insert(id, w);
         self.publish_prefixes();
         Ok(id)
+    }
+
+    /// Drop RIB state for `p` when no enabled watch still covers it.
+    /// Prevents ghost peer paths after unwatch/disable.
+    async fn maybe_untrack(&self, p: Prefix) {
+        if self.inner.trie.read().await.covering(&p).is_empty() {
+            self.inner.rib.remove_prefix(&p);
+        }
     }
 
     pub async fn delete_watch(&self, id: i64) -> anyhow::Result<bool> {
@@ -303,6 +320,7 @@ impl Engine {
         if let Some((_, w)) = self.inner.watches.remove(&id) {
             if let Some(p) = w.pfx {
                 self.inner.trie.write().await.remove(&p, id);
+                self.maybe_untrack(p).await;
             }
         }
         if let Ok(ids) = self.inner.store.resolve_alerts_for_watch(id) {
@@ -359,8 +377,9 @@ impl Engine {
         for v in asn_monitor_asns(&monitors).iter() {
             self.inner.monitored_asns.insert(*v);
         }
-        *self.inner.state.params.write().await =
-            monitors::MonitorParams::from_instances(&monitors);
+        *self.inner.state.params.write().await = Arc::new(
+            monitors::MonitorParams::from_instances(&monitors),
+        );
         Ok(())
     }
 
@@ -392,6 +411,13 @@ impl Engine {
             }
         };
         a = stored;
+
+        // A silenced alert stays quiet: no UI broadcast, no webhook.
+        // The row still bumps (count/last_seen) so the condition's
+        // activity is recorded.
+        if Self::is_silenced(&a) {
+            return;
+        }
 
         // fade-off: suppress repeat broadcasts for the same condition
         let key = a.dedup_key.clone();
@@ -493,7 +519,6 @@ impl Engine {
         let ctx = MonCtx {
             rib: &self.inner.rib,
             roas: &roas,
-            irrd: &self.inner.irrd,
             state: &self.inner.state,
             default_group: self.inner.cfg.default_group.as_str(),
             watches: &self.inner.watches,
@@ -538,7 +563,6 @@ impl Engine {
         let ctx = MonCtx {
             rib: &self.inner.rib,
             roas: &roas,
-            irrd: &self.inner.irrd,
             state: &self.inner.state,
             default_group: self.inner.cfg.default_group.as_str(),
             watches: &self.inner.watches,
@@ -585,7 +609,6 @@ impl Engine {
         let ctx = MonCtx {
             rib: &self.inner.rib,
             roas: &roas,
-            irrd: &self.inner.irrd,
             state: &self.inner.state,
             default_group: self.inner.cfg.default_group.as_str(),
             watches: &self.inner.watches,
@@ -607,7 +630,12 @@ impl Engine {
         };
         let keys: Vec<(String, String)> = open
             .iter()
-            .filter(|a| matches!(a.kind.as_str(), "hijack" | "rpki" | "path" | "moas"))
+            .filter(|a| {
+                matches!(
+                    a.kind.as_str(),
+                    "hijack" | "rpki" | "path" | "moas" | "visibility" | "aspa" | "misconfiguration"
+                )
+            })
             .map(|a| (a.dedup_key.clone(), a.prefix.clone().unwrap_or_default()))
             .collect();
         if keys.is_empty() {
@@ -617,7 +645,6 @@ impl Engine {
         let ctx = MonCtx {
             rib: &self.inner.rib,
             roas: &roas,
-            irrd: &self.inner.irrd,
             state: &self.inner.state,
             default_group: self.inner.cfg.default_group.as_str(),
             watches: &self.inner.watches,
@@ -632,7 +659,6 @@ impl Engine {
         let ctx = MonCtx {
             rib: &self.inner.rib,
             roas: &roas,
-            irrd: &self.inner.irrd,
             state: &self.inner.state,
             default_group: self.inner.cfg.default_group.as_str(),
             watches: &self.inner.watches,
@@ -644,9 +670,29 @@ impl Engine {
         }
     }
 
+    /// True while an alert's silence window is still open. A
+    /// silenced alert with no expiry (or an unparseable timestamp)
+    /// counts as silenced indefinitely.
+    fn is_silenced(a: &Alert) -> bool {
+        if a.state != AlertState::Silenced {
+            return false;
+        }
+        match &a.silenced_until {
+            Some(until) => match chrono::DateTime::parse_from_rfc3339(until) {
+                Ok(t) => t > chrono::Utc::now(),
+                Err(_) => true,
+            },
+            None => true,
+        }
+    }
+
     /// Re-broadcast open alerts whose last notification is older than
     /// notify_interval_secs (bgpalerter notificationInterval).
+    /// Renotify timing is tracked per dedup_key in MonitorState --
+    /// keying off last_seen alone re-notified every sweep once an
+    /// alert went quiet, regardless of the configured interval.
     async fn notify_sweep(&self) {
+        let interval = Duration::from_secs(self.inner.cfg.notify_interval_secs.max(60) as u64);
         let cutoff = chrono::Utc::now()
             - chrono::Duration::seconds(self.inner.cfg.notify_interval_secs.max(60));
         let cutoff_s = cutoff.to_rfc3339();
@@ -658,12 +704,43 @@ impl Engine {
             Ok(v) => v,
             Err(_) => return,
         };
+        let now = Instant::now();
         for a in open {
-            if a.last_seen < cutoff_s {
+            // only quiet alerts: actively-firing ones already
+            // renotify through the raise() path
+            if Self::is_silenced(&a) || a.last_seen >= cutoff_s {
+                continue;
+            }
+            let key = a.dedup_key.clone();
+            let due = self
+                .inner
+                .state
+                .renotify_at
+                .get(&key)
+                .map(|t| now.duration_since(*t) >= interval)
+                .unwrap_or(true);
+            if due {
+                self.inner.state.renotify_at.insert(key, now);
                 self.inner.notifiers.dispatch(&a, notify::NotifyEvent::Renotify);
-                let _ = self.inner.broadcast.send(LiveEvent::Alert(Box::new(a)));
             }
         }
+    }
+
+    /// Periodic IRR route-object checks for monitored ASNs. Runs off
+    /// the event path so IRRD latency can't stall BGP processing.
+    async fn irr_sweep(&self) {
+        let refresh = self.inner.cfg.irr_refresh_secs.max(60) as i64;
+        let (raise, resolve) = monitors::asn_irr_sweep(
+            &self.inner.irrd,
+            &self.inner.state,
+            100,
+            refresh,
+        )
+        .await;
+        for a in raise {
+            self.raise(a).await;
+        }
+        self.resolve_keys(resolve).await;
     }
 
     /// Per-prefix observed state for the UI detail view.
@@ -714,6 +791,7 @@ impl Inner {
                 let mut last_resolve = Instant::now() - Duration::from_secs(3600);
                 let mut last_roa = Instant::now() - Duration::from_secs(3600);
                 let mut last_notify = Instant::now() - Duration::from_secs(3600);
+                let mut last_irr = Instant::now() - Duration::from_secs(3600);
                 let mut last_notifiers = Instant::now() - Duration::from_secs(120);
                 let mut last_webhooks = Instant::now() - Duration::from_secs(3600);
                 let mut last_roa_snap = Instant::now() - Duration::from_secs(3600);
@@ -756,6 +834,10 @@ impl Inner {
                         last_notify = Instant::now();
                         Engine { inner: Arc::clone(&inner) }.notify_sweep().await;
                     }
+                    if last_irr.elapsed() >= Duration::from_secs(60) {
+                        last_irr = Instant::now();
+                        Engine { inner: Arc::clone(&inner) }.irr_sweep().await;
+                    }
                     if last_notifiers.elapsed() >= Duration::from_secs(60) {
                         last_notifiers = Instant::now();
                         let _ = Engine { inner: Arc::clone(&inner) }
@@ -780,6 +862,13 @@ impl Inner {
                                 Err(e) => warn!("alert purge failed: {e}"),
                                 _ => {}
                             }
+                        }
+                        if let Err(e) = inner.store.purge_expired_sessions() {
+                            warn!("session purge failed: {e}");
+                        }
+                        // delivered rows kept 7d, dead-lettered 30d
+                        if let Err(e) = inner.store.purge_webhook_queue(7, 30) {
+                            warn!("webhook queue purge failed: {e}");
                         }
                     }
                     let snap_secs = inner.cfg.roa_snapshot_secs;
@@ -877,24 +966,26 @@ impl Inner {
             }));
         }
 
-        // RTR client for RPKI ROA/ASPA sync. Serial + ROA set both
-        // persist (kv "rtr:last_serial" + "{db}.roas" snapshot written
-        // every 10min), so restarts resume incrementally. A bare serial
-        // without the ROA set would yield deltas against an empty
-        // cache -- both halves are required.
+        // RTR client for RPKI ROA/ASPA sync. The resume serial comes
+        // from the ROA set itself (populated by the "{db}.roas"
+        // snapshot at boot, rewritten every roa_snapshot_secs), so a
+        // missing or corrupt snapshot yields serial 0 and a full
+        // resync -- a bare kv serial without the set would resume
+        // deltas against an empty table.
         if let Some(addr_s) = self.cfg.rtr_addr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             match xbgpmon_enrich::parse_addr(addr_s) {
                 Ok(addr) => {
-                    let store_get = Arc::clone(&self.store);
+                    let roas_src = Arc::clone(&self.roas);
                     let store_set = Arc::clone(&self.store);
                     let client = RtrClient::new(addr, Arc::clone(&self.roas))
                         .with_serial_persistence(
                             Arc::new(move || {
-                                store_get
-                                    .kv_get("rtr:last_serial")
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|s| s.parse::<i64>().ok())
+                                // Only the RTR client writes the set,
+                                // and never between sessions, so this
+                                // try_read cannot contend in practice.
+                                roas_src
+                                    .try_read()
+                                    .map(|g| if g.len() > 0 { g.serial } else { 0 })
                                     .unwrap_or(0)
                             }),
                             Arc::new(move |s: i64| {
