@@ -53,8 +53,8 @@ impl IrrdFeed {
     }
 }
 
-/// One observed path row: (prefix, collector) -> (origin, path).
-type Seen = HashMap<(String, String), (Option<u32>, Vec<u32>)>;
+/// prefix -> collector -> (origin, path) last seen.
+type Seen = HashMap<String, HashMap<String, (Option<u32>, Vec<u32>)>>;
 
 #[async_trait]
 impl Connector for IrrdFeed {
@@ -101,7 +101,10 @@ impl Connector for IrrdFeed {
                 .await;
 
             let mut round_updates = 0u64;
+            let mut polled: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for pfx_text in list.iter().take(self.max_prefixes()) {
+                polled.insert(pfx_text.clone());
                 match self.poll_prefix(&client, &base, pfx_text).await {
                     Ok(rows) => {
                         round_updates += self.diff_and_emit(&tx, pfx_text, rows, &mut seen).await;
@@ -113,6 +116,10 @@ impl Connector for IrrdFeed {
                 // be polite: ~10 req/s max
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // Drop `seen` entries for prefixes no longer polled
+            // (watch removed or beyond max_prefixes) so the map can't
+            // grow without bound and stale withdrawals can't fire.
+            seen.retain(|p, _| polled.contains(p.as_str()));
             updates += round_updates;
             info!("{}: poll round done, {} updates", self.name, round_updates);
             tokio::time::sleep(Duration::from_secs(self.interval())).await;
@@ -128,9 +135,10 @@ impl IrrdFeed {
         base: &str,
         prefix: &str,
     ) -> anyhow::Result<Vec<(String, Option<u32>, Vec<u32>)>> {
-        let url = format!("{}/api/bgp/prefix?prefix={}", base, prefix);
+        let url = format!("{}/api/bgp/prefix", base);
         let v: Value = client
             .get(&url)
+            .query(&[("prefix", prefix)])
             .send()
             .await
             .context("irrd3 bgp/prefix request")?
@@ -174,45 +182,53 @@ impl IrrdFeed {
         let Some(pr) = pfx::range(prefix_text) else { return 0 };
         let prefix = Prefix { afi: pr.afi, len: pr.len, start: pr.start };
         let ts = chrono::Utc::now().timestamp();
-        let mut emitted = 0u64;
 
-        // current snapshot keys for this prefix
-        let mut current: HashMap<String, (Option<u32>, Vec<u32>)> = HashMap::new();
-        for (collector, origin, path) in rows {
-            current.insert(collector.clone(), (origin, path.clone()));
-            // Every poll is a fresh observation: emit an announce even
-            // when unchanged, so event-driven monitors (hijack, RPKI,
-            // path) keep evaluating steady-state routes. The engine's
-            // RIB upsert makes repeats idempotent.
-            let ev = BgpEvent {
-                kind: EventKind::Announce,
-                source: self.name.clone(),
-                collector: Some(collector.clone()),
-                peer: None,
-                peer_asn: None,
-                prefix,
-                path: AsPath::new(path.clone()),
-                origin,
-                next_hop: None,
-                communities: Vec::new(),
-                ts,
-                possible_ris: false,
-            };
-            if tx.send(SourceMsg::Event(ev)).await.is_ok() {
-                emitted += 1;
-            }
-            let key = (prefix_text.to_string(), collector.clone());
-            seen.insert(key, (origin, path));
-        }
-
-        // withdrawals: seen keys for this prefix no longer present
-        let gone: Vec<(String, String)> = seen
+        let prev = seen.entry(prefix_text.to_string()).or_default();
+        // Collectors absent from this poll's rows get withdrawals.
+        // Computed up front while `prev` still holds last poll's
+        // state; borrows row strings so nothing is cloned.
+        let incoming: std::collections::HashSet<&str> =
+            rows.iter().map(|r| r.0.as_str()).collect();
+        let gone: Vec<String> = prev
             .keys()
-            .filter(|(p, _)| p == prefix_text)
-            .filter(|(_, c)| !current.contains_key(c))
+            .filter(|c| !incoming.contains(c.as_str()))
             .cloned()
             .collect();
-        for (p, c) in gone {
+        let mut emitted = 0u64;
+
+        for (collector, origin, path) in rows {
+            let changed = prev
+                .get(&collector)
+                .map(|(o, p)| *o != origin || p != &path)
+                .unwrap_or(true);
+            // Emit an announce only when this collector's observed
+            // (origin, path) actually changed. Steady-state routes are
+            // re-evaluated by the engine's periodic sweeps, so
+            // re-announcing every row every poll would just flood the
+            // event pipeline.
+            if changed {
+                let ev = BgpEvent {
+                    kind: EventKind::Announce,
+                    source: self.name.clone(),
+                    collector: Some(collector.clone()),
+                    peer: None,
+                    peer_asn: None,
+                    prefix,
+                    path: AsPath::new(path.clone()),
+                    origin,
+                    next_hop: None,
+                    communities: Vec::new(),
+                    ts,
+                    possible_ris: false,
+                };
+                if tx.send(SourceMsg::Event(ev)).await.is_ok() {
+                    emitted += 1;
+                }
+            }
+            prev.insert(collector, (origin, path));
+        }
+
+        for c in gone {
             let ev = BgpEvent {
                 kind: EventKind::Withdraw,
                 source: self.name.clone(),
@@ -230,7 +246,7 @@ impl IrrdFeed {
             if tx.send(SourceMsg::Event(ev)).await.is_ok() {
                 emitted += 1;
             }
-            seen.remove(&(p, c.clone()));
+            prev.remove(&c);
         }
         emitted
     }

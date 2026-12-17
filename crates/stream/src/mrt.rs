@@ -8,6 +8,7 @@
 //!   url            http(s) URL or local path of the dump (.gz ok)
 //!   collector      logical collector name for events (default: url host)
 //!   interval_secs  refetch period (default 3600; 0 = once)
+//!   download_timeout_secs  transfer cap (default 900)
 //!   source_asn     optional: only emit rows whose peer_asn matches
 //!   prefix         optional: only emit rows inside this prefix
 //!   path_regex     optional: only emit rows whose path matches
@@ -33,7 +34,10 @@ use crate::{Connector, PrefixFeed, SnapshotPhase, SourceMsg};
 pub struct MrtStats {
     pub records: u64,
     pub routes: u64,
+    /// RIB entry rows parsed from the dump.
     pub entries: u64,
+    /// Rows that passed filters and were emitted as events.
+    pub emitted: u64,
     pub skipped: u64,
 }
 
@@ -85,15 +89,19 @@ impl<R: Read> MrtReader<R> {
     }
     fn bytes(&mut self, n: usize) -> Vec<u8> {
         self.need(n);
-        let avail = self.buf.len().saturating_sub(self.pos);
-        let take = n.min(avail);
-        let s = self.buf[self.pos..self.pos + take].to_vec();
-        self.pos += n;
+        // Clamp the cursor: a truncated record at EOF must never
+        // leave pos beyond buf.len() (the next need() would panic
+        // in drain()).
+        let start = self.pos.min(self.buf.len());
+        let take = n.min(self.buf.len() - start);
+        let s = self.buf[start..start + take].to_vec();
+        self.pos = start + take;
         s
     }
     fn skip(&mut self, n: usize) {
         self.need(n);
-        self.pos += n;
+        let start = self.pos.min(self.buf.len());
+        self.pos = (start + n).min(self.buf.len());
     }
 }
 
@@ -403,8 +411,9 @@ impl Connector for MrtDump {
             match self.fetch_and_emit(&tx, &url, filter_prefix.as_ref(), source_asn).await {
                 Ok(stats) => {
                     info!(
-                        "{}: dump {} routes={} entries={} skipped={}",
-                        self.name, self.collector(), stats.routes, stats.entries, stats.skipped
+                        "{}: dump {} routes={} entries={} emitted={} skipped={}",
+                        self.name, self.collector(), stats.routes, stats.entries,
+                        stats.emitted, stats.skipped
                     );
                 }
                 Err(e) => warn!("{}: dump failed: {e:#}", self.name),
@@ -426,6 +435,13 @@ impl MrtDump {
         source_asn: Option<u32>,
     ) -> anyhow::Result<MrtStats> {
         let collector = self.collector();
+
+        // Download BEFORE Snapshot Begin: a failed fetch must not
+        // wipe this source's existing RIB state (Begin clears the
+        // source's slots engine-side).
+        let dest = download(url, self.download_timeout_secs()).await?;
+        let path = dest.to_string_lossy().to_string();
+
         let _ = tx
             .send(SourceMsg::Snapshot {
                 source: self.name.clone(),
@@ -434,20 +450,46 @@ impl MrtDump {
             })
             .await;
 
-        // Download to a temp file (plain or .gz handled by parser).
-        let dest = download(url).await?;
-        let path = dest.to_string_lossy().to_string();
+        // Parse+emit, then ALWAYS send End so the source leaves
+        // "syncing" state even when parsing fails partway.
+        let stats = self.parse_and_emit(tx, &path, filter, source_asn).await;
 
+        let _ = tx
+            .send(SourceMsg::Snapshot {
+                source: self.name.clone(),
+                collector,
+                phase: SnapshotPhase::End,
+            })
+            .await;
+        let _ = tokio::fs::remove_file(&dest).await;
+        stats
+    }
+
+    fn download_timeout_secs(&self) -> u64 {
+        self.params
+            .get("download_timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(900)
+    }
+
+    async fn parse_and_emit(
+        &self,
+        tx: &mpsc::Sender<SourceMsg>,
+        path: &str,
+        filter: Option<&pfx::PrefixRange>,
+        source_asn: Option<u32>,
+    ) -> anyhow::Result<MrtStats> {
         let name = self.name.clone();
-        let collector2 = collector.clone();
+        let collector = self.collector();
         let (stats_tx, stats_rx) = tokio::sync::oneshot::channel();
         let filter_owned = filter.cloned();
         let tx_clone = tx.clone();
+        let path_owned = path.to_string();
 
         // Parse on a blocking thread -- MRT parsing is CPU/IO bound.
         let handle = tokio::task::spawn_blocking(move || {
             let mut count: u64 = 0;
-            let stats = routes(&path, &mut |row| {
+            let mut stats = routes(&path_owned, &mut |row| {
                 count += 1;
                 // filters
                 if let Some(f) = &filter_owned {
@@ -475,11 +517,13 @@ impl MrtDump {
                 let ev = BgpEvent {
                     kind: EventKind::Announce,
                     source: name.clone(),
-                    collector: Some(collector2.clone()),
+                    collector: Some(collector.clone()),
                     peer: row.peer_ip.map(|i| i.to_string()),
                     peer_asn: row.peer_asn,
                     prefix,
-                    origin: Some(row.origin),
+                    // AS_PATH may be absent (origin 0); don't emit a
+                    // phantom AS0 origin.
+                    origin: (row.origin != 0).then_some(row.origin),
                     path,
                     next_hop: row.peer_ip,
                     communities: Vec::new(),
@@ -491,28 +535,20 @@ impl MrtDump {
                 // RIB rows mid-snapshot.
                 let _ = tx_clone.blocking_send(SourceMsg::Event(ev));
             });
-            let mut stats = stats;
-            stats.entries = count;
+            stats.emitted = count;
             let _ = stats_tx.send(stats);
         });
 
-        let _ = handle.await;
-        let stats = stats_rx.await.unwrap_or_default();
-        let _ = tokio::fs::remove_file(&dest).await;
-
-        let _ = tx
-            .send(SourceMsg::Snapshot {
-                source: self.name.clone(),
-                collector,
-                phase: SnapshotPhase::End,
-            })
-            .await;
-        Ok(stats)
+        match handle.await {
+            Ok(()) => Ok(stats_rx.await.unwrap_or_default()),
+            Err(e) => Err(anyhow!("mrt parse task failed: {e}")),
+        }
     }
 }
 
 /// Download `url` to a temp file (supports http(s) and local paths).
-async fn download(url: &str) -> anyhow::Result<PathBuf> {
+/// `timeout_secs` bounds the whole transfer; local copies ignore it.
+async fn download(url: &str, timeout_secs: u64) -> anyhow::Result<PathBuf> {
     let is_remote = url.starts_with("http://") || url.starts_with("https://");
     let dest = std::env::temp_dir().join(format!(
         "xbgpmon-mrt-{}-{}.bin",
@@ -522,6 +558,8 @@ async fn download(url: &str) -> anyhow::Result<PathBuf> {
     if is_remote {
         let client = reqwest::Client::builder()
             .user_agent(concat!("xbgpmon/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(timeout_secs.max(60)))
             .build()?;
         let mut resp = client.get(url).send().await?.error_for_status()?;
         let mut f = tokio::fs::File::create(&dest).await?;

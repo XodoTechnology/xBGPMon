@@ -16,10 +16,9 @@ use anyhow::{anyhow, Context};
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
@@ -28,6 +27,13 @@ use xbgpmon_core::{AsPath, BgpEvent, EventKind, Prefix, SourceStatus};
 use xbgpmon_pfx as pfx;
 
 use crate::{Connector, PrefixFeed, SourceMsg};
+
+/// A pending subscribe/unsubscribe for one watched prefix.
+#[derive(Debug)]
+struct SubMsg {
+    add: bool,
+    prefix: String,
+}
 
 /// RIS anycast beacon prefixes -- filtered from normal monitoring.
 const BEACONS_V4: &[&str] = &[
@@ -120,16 +126,23 @@ impl Connector for RisLive {
         let beacons = beacon_prefixes();
         let mut backoff = Duration::from_secs(1);
         let mut sub_prefixes: HashSet<String> = HashSet::new();
+        let mut pending: VecDeque<SubMsg> = VecDeque::new();
         let mut prefix_rx = prefixes;
 
         loop {
-            match self.session(&tx, &beacons, &mut sub_prefixes, &mut prefix_rx).await {
+            let session_start = tokio::time::Instant::now();
+            match self.session(&tx, &beacons, &mut sub_prefixes, &mut pending, &mut prefix_rx).await {
                 Ok(()) => {
                     info!("{}: connection closed, reconnecting", self.name);
                 }
                 Err(e) => {
                     warn!("{}: session error: {e:#}", self.name);
                 }
+            }
+            // A session that stayed up resets the backoff: only rapid
+            // flapping should escalate to the 60s ceiling.
+            if session_start.elapsed() > Duration::from_secs(300) {
+                backoff = Duration::from_secs(1);
             }
             // status: disconnected
             let _ = tx
@@ -155,12 +168,15 @@ impl RisLive {
         &self,
         tx: &mpsc::Sender<SourceMsg>,
         beacons: &[Prefix],
-        sub_prefixes: &mut HashSet<String>,
+        sent: &mut HashSet<String>,
+        pending: &mut VecDeque<SubMsg>,
         prefix_rx: &mut Option<PrefixFeed>,
     ) -> anyhow::Result<()> {
         // New socket = fresh subscription state on the RIS side; the
-        // `sent` set must be cleared or reconnects never re-subscribe.
-        sub_prefixes.clear();
+        // `sent` set and pending queue must be cleared or reconnects
+        // never re-subscribe.
+        sent.clear();
+        pending.clear();
 
         let mut url = Url::parse(&self.url()).context("bad RIS url")?;
         {
@@ -170,9 +186,13 @@ impl RisLive {
             q.append_pair("instance", &self.name);
         }
 
-        let (ws, _resp) = connect_async(url.as_str())
-            .await
-            .context("ris websocket connect")?;
+        let (ws, _resp) = tokio::time::timeout(
+            Duration::from_secs(30),
+            connect_async(url.as_str()),
+        )
+        .await
+        .context("ris websocket connect timeout")?
+        .context("ris websocket connect")?;
         let (mut sink, mut stream) = ws.split();
 
         // Initial subscription. In "prefixes" mode we must NOT send an
@@ -204,17 +224,22 @@ impl RisLive {
 
         let mut updates: u64 = 0;
         let mut last_status = tokio::time::Instant::now();
+        // Subscription messages are paced (~7/s, RIS rate limit) and
+        // drained one per tick so a large watch set never stalls
+        // message processing.
+        let mut next_sub_tick = tokio::time::Instant::now();
 
-        // If a prefix feed exists and mode is "prefixes", subscribe to
-        // the current set now and on every change.
+        // If a prefix feed exists and mode is "prefixes", queue the
+        // current set now and reconcile on every change.
         if mode == "prefixes" {
             if let Some(rx) = prefix_rx.as_mut() {
-                self.sync_prefix_subscriptions(&mut sink, rx, sub_prefixes, beacons).await?;
+                self.reconcile_subscriptions(rx.borrow().as_slice(), sent, pending);
             }
         }
 
         loop {
-            // Watch for prefix feed changes without starving the socket.
+            // Watch for prefix feed changes and pending sub/unsub
+            // sends without starving the socket.
             let msg = tokio::select! {
                 m = stream.next() => m,
                 ch = async {
@@ -228,7 +253,23 @@ impl RisLive {
                 } => {
                     if ch.is_some() {
                         if let Some(rx) = prefix_rx.as_mut() {
-                            let _ = self.sync_prefix_subscriptions(&mut sink, rx, sub_prefixes, beacons).await;
+                            self.reconcile_subscriptions(rx.borrow().as_slice(), sent, pending);
+                        }
+                    }
+                    continue;
+                }
+                _ = tokio::time::sleep_until(next_sub_tick) => {
+                    next_sub_tick = tokio::time::Instant::now()
+                        + Duration::from_millis(140);
+                    if let Some(sm) = pending.pop_front() {
+                        if let Err(e) = self.send_sub_msg(&mut sink, &base, &sm).await {
+                            warn!("{}: sub msg send failed: {e:#}", self.name);
+                            return Err(e);
+                        }
+                        if sm.add {
+                            sent.insert(sm.prefix.clone());
+                        } else {
+                            sent.remove(&sm.prefix);
                         }
                     }
                     continue;
@@ -295,47 +336,68 @@ impl RisLive {
         Ok(())
     }
 
-    /// Send a ris_subscribe per watched prefix not yet subscribed.
-    /// Throttled to ~7 msg/s to stay under RIS rate limits.
-    async fn sync_prefix_subscriptions<S>(
+    /// Reconcile the wanted prefix set against `sent` + `pending`:
+    /// queue subscribes for additions and unsubscribes for removals.
+    /// Pending entries for a prefix are replaced, so a prefix that
+    /// flips between polls only ever has one queued message.
+    fn reconcile_subscriptions(
+        &self,
+        list: &[String],
+        sent: &mut HashSet<String>,
+        pending: &mut VecDeque<SubMsg>,
+    ) {
+        let want: HashSet<&str> = list.iter().map(|s| s.as_str()).collect();
+        for p in list {
+            if !sent.contains(p.as_str()) {
+                self.queue_sub(pending, true, p.clone());
+            }
+        }
+        let removed: Vec<String> = sent
+            .iter()
+            .filter(|p| !want.contains(p.as_str()))
+            .cloned()
+            .collect();
+        for p in removed {
+            self.queue_sub(pending, false, p.clone());
+            sent.remove(&p);
+        }
+        // Drop queued adds for prefixes no longer wanted, and queued
+        // unsubs for prefixes that are wanted again.
+        pending.retain(|m| {
+            let wanted = want.contains(m.prefix.as_str());
+            wanted == m.add
+        });
+        if !pending.is_empty() {
+            debug!("{}: {} prefix sub msgs queued", self.name, pending.len());
+        }
+    }
+
+    /// Queue a subscribe/unsubscribe, replacing any pending message
+    /// for the same prefix (latest state wins).
+    fn queue_sub(&self, pending: &mut VecDeque<SubMsg>, add: bool, prefix: String) {
+        pending.retain(|m| m.prefix != prefix);
+        pending.push_back(SubMsg { add, prefix });
+    }
+
+    /// Send one queued subscribe/unsubscribe message (~140ms pacing
+    /// is applied by the caller's tick).
+    async fn send_sub_msg<S>(
         &self,
         sink: &mut S,
-        rx: &watch::Receiver<Arc<Vec<String>>>,
-        sent: &mut HashSet<String>,
-        _beacons: &[Prefix],
+        base: &Value,
+        sm: &SubMsg,
     ) -> anyhow::Result<()>
     where
         S: futures::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
     {
-        let list = rx.borrow().clone();
-        let mut new: Vec<String> = list
-            .iter()
-            .filter(|p| !sent.contains(p.as_str()))
-            .cloned()
-            .collect();
-        new.sort();
-        new.dedup();
-        if new.is_empty() {
-            return Ok(());
-        }
-        debug!("{}: subscribing to {} prefixes", self.name, new.len().min(500));
-        let base = self.base_subscription();
-        for p in new.iter().take(500) {
-            let mut sub = base.clone();
-            sub["prefix"] = json!(p);
-            sink.send(Message::Text(
-                json!({"type": "ris_subscribe", "data": sub})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .map_err(|e| anyhow!("subscribe send: {e}"))?;
-            sent.insert(p.clone());
-            tokio::time::sleep(Duration::from_millis(140)).await;
-        }
-        if new.len() > 500 {
-            debug!("{}: {} prefix subs deferred to next change", self.name, new.len() - 500);
-        }
+        let mut sub = base.clone();
+        sub["prefix"] = json!(sm.prefix);
+        let kind = if sm.add { "ris_subscribe" } else { "ris_unsubscribe" };
+        sink.send(Message::Text(
+            json!({"type": kind, "data": sub}).to_string().into(),
+        ))
+        .await
+        .map_err(|e| anyhow!("{kind} send: {e}"))?;
         Ok(())
     }
 }
