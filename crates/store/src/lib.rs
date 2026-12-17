@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS notifiers (
     secret        TEXT,
     fmt           TEXT NOT NULL DEFAULT 'json',
     min_severity  TEXT NOT NULL DEFAULT 'info',
+    groups        TEXT NOT NULL DEFAULT '[]',
     enabled       INTEGER NOT NULL DEFAULT 1,
     created_at    TEXT NOT NULL
 );
@@ -143,6 +144,17 @@ impl Store {
             Connection::open(path)?
         };
         conn.execute_batch(SCHEMA)?;
+        // Idempotent column migrations for tables created before a
+        // column was added (CREATE TABLE IF NOT EXISTS won't alter).
+        for ddl in [
+            "ALTER TABLE notifiers ADD COLUMN groups TEXT NOT NULL DEFAULT '[]'",
+        ] {
+            if let Err(e) = conn.execute_batch(ddl) {
+                if !e.to_string().contains("duplicate column") {
+                    return Err(e.into());
+                }
+            }
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -321,26 +333,28 @@ impl Store {
             .optional()?;
         let id = if let Some(id) = existing {
             c.execute(
-                "UPDATE notifiers SET url=?2,secret=?3,fmt=?4,min_severity=?5,enabled=?6 WHERE id=?1",
+                "UPDATE notifiers SET url=?2,secret=?3,fmt=?4,min_severity=?5,groups=?6,enabled=?7 WHERE id=?1",
                 params![
                     id,
                     n.url,
                     n.secret,
                     n.format,
                     n.min_severity.as_str(),
+                    serde_json::to_string(&n.groups)?,
                     n.enabled as i64
                 ],
             )?;
             id
         } else {
             c.execute(
-                "INSERT INTO notifiers(name,url,secret,fmt,min_severity,enabled,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT INTO notifiers(name,url,secret,fmt,min_severity,groups,enabled,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     n.name,
                     n.url,
                     n.secret,
                     n.format,
                     n.min_severity.as_str(),
+                    serde_json::to_string(&n.groups)?,
                     n.enabled as i64,
                     now
                 ],
@@ -801,6 +815,7 @@ fn monitor_row(r: &Row) -> rusqlite::Result<MonitorInstance> {
 }
 
 fn notifier_row(r: &Row) -> rusqlite::Result<Notifier> {
+    let groups_json: String = r.get("groups")?;
     Ok(Notifier {
         id: r.get("id")?,
         name: r.get("name")?,
@@ -811,6 +826,7 @@ fn notifier_row(r: &Row) -> rusqlite::Result<Notifier> {
             "min_severity",
         )?))
         .unwrap_or(Severity::Info),
+        groups: serde_json::from_str(&groups_json).unwrap_or_default(),
         enabled: r.get::<_, i64>("enabled")? != 0,
         created_at: r.get("created_at")?,
     })

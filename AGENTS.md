@@ -80,6 +80,19 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   (~3-20), RIS Live hundreds of real peers. Set
   `threshold_min_peers`/`visibility` thresholds with the source mix in
   mind (feed-only deployments see small counts).
+- **Snapshot-sync exclusion + post_snapshot_sweep**: while a
+  Snapshot{Begin..End} source is syncing, its peers are excluded from
+  peer_count/origins_for_filtered, so hijack/moas can never fire
+  mid-snapshot (mrt_dump emits every announce inside the window).
+  `Engine::post_snapshot_sweep` runs at Snapshot End: for each tracked
+  prefix covered by a watch it synthesizes one Announce per distinct
+  (prefix, origin) via `Rib::origin_paths` and re-runs `on_event` with
+  full state. Event-driven checks (rpki/path_match/newprefix) already
+  ran per-event; dedup keys + fired_once keep re-runs idempotent.
+- **MOAS monitor**: `moas` watch flag; alerts when >=2 origins each
+  have >= `moas_min_peers` peers (default 2, `moas` monitor instance
+  `threshold_min_peers`). Dedup `moas:{wid}:{prefix}`, resolves when
+  qualifying origins drop <2 or watch disables moas.
 - **newprefix/asn-monitor one-shot state is in-memory** -- re-fires
   after restart (by design for v1).
 - RIS Live practical sub cap ~10k prefixes (engine truncates feed).

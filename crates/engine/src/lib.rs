@@ -480,8 +480,72 @@ impl Engine {
         if phase == SnapshotPhase::End {
             let inner = Arc::clone(&self.inner);
             tokio::spawn(async move {
-                Engine { inner }.visibility_sweep().await;
+                let eng = Engine { inner };
+                eng.visibility_sweep().await;
+                eng.post_snapshot_sweep().await;
             });
+        }
+    }
+
+    /// Re-evaluate peer-count-gated monitors after a snapshot completes.
+    ///
+    /// While a snapshot source is syncing, its peers are excluded from
+    /// peer_count/origins_for_filtered, so hijack/moas checks see zero
+    /// corroboration and can never fire on snapshot feeds (mrt_dump).
+    /// Once the snapshot ends we synthesize one announce per distinct
+    /// (prefix, origin) in the RIB and run the normal monitor path with
+    /// complete state. Event-driven checks (rpki, path_match, ...)
+    /// already ran per-event; their dedup/baseline state makes re-runs
+    /// idempotent.
+    async fn post_snapshot_sweep(&self) {
+        let prefixes = self.inner.rib.tracked_vec();
+        if prefixes.is_empty() {
+            return;
+        }
+        let syncing = self.inner.rib.syncing_sources();
+        let roas = self.inner.roas.read().await;
+        let ctx = MonCtx {
+            rib: &self.inner.rib,
+            roas: &roas,
+            irrd: &self.inner.irrd,
+            state: &self.inner.state,
+            default_group: self.inner.cfg.default_group.as_str(),
+            watches: &self.inner.watches,
+            monitored_asns: &self.inner.monitored_asns,
+        };
+        let now = chrono::Utc::now().timestamp();
+        let mut seen_dedup: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut raised = 0usize;
+        for p in prefixes {
+            let matching = self.inner.trie.read().await.covering(&p);
+            if matching.is_empty() {
+                continue;
+            }
+            for (origin, path) in self.inner.rib.origin_paths(p, &syncing) {
+                let ev = BgpEvent {
+                    kind: EventKind::Announce,
+                    source: "snapshot-sweep".to_string(),
+                    collector: None,
+                    peer: None,
+                    peer_asn: None,
+                    prefix: p,
+                    origin: Some(origin),
+                    path,
+                    next_hop: None,
+                    communities: Vec::new(),
+                    ts: now,
+                    possible_ris: false,
+                };
+                for a in monitors::on_event(&ctx, &ev, &matching).await {
+                    if seen_dedup.insert(a.dedup_key.clone()) {
+                        self.raise(a).await;
+                        raised += 1;
+                    }
+                }
+            }
+        }
+        if raised > 0 {
+            info!("post-snapshot sweep raised {raised} alert(s)");
         }
     }
 
@@ -505,14 +569,14 @@ impl Engine {
     }
 
     async fn resolve_sweep(&self) {
-        // gather open hijack/rpki/path dedup keys and test conditions
+        // gather open hijack/rpki/path/moas dedup keys and test conditions
         let open = match self.inner.store.list_alerts(Some("open"), None, None, 1000, None) {
             Ok(v) => v,
             Err(_) => return,
         };
         let keys: Vec<(String, String)> = open
             .iter()
-            .filter(|a| matches!(a.kind.as_str(), "hijack" | "rpki" | "path"))
+            .filter(|a| matches!(a.kind.as_str(), "hijack" | "rpki" | "path" | "moas"))
             .map(|a| (a.dedup_key.clone(), a.prefix.clone().unwrap_or_default()))
             .collect();
         if keys.is_empty() {
@@ -528,7 +592,7 @@ impl Engine {
             watches: &self.inner.watches,
             monitored_asns: &self.inner.monitored_asns,
         };
-        let resolved = monitors::resolve_sweep(&ctx, &keys);
+        let resolved = monitors::resolve_sweep(&ctx, &keys).await;
         self.resolve_keys(resolved).await;
     }
 

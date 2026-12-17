@@ -120,10 +120,13 @@ pages.dash = async (main) => {
     <div class="grid cols-2" style="margin-top:14px">
       <div class="card"><h3>Sources</h3><div id="sources"></div></div>
       <div class="card"><h3>Recent alerts</h3><div class="feed" id="feed"></div></div>
-    </div>`;
+    </div>
+    <div class="card" style="margin-top:14px"><h3>Tracked prefixes <span id="rib-count" class="sub"></span></h3>
+      <div id="rib-list" class="mono" style="max-height:220px;overflow:auto;font-size:12px"></div></div>`;
   renderStats();
   renderSources();
   loadFeed();
+  loadRib();
 };
 
 async function renderStats() {
@@ -162,6 +165,17 @@ async function renderSources() {
         : `<span class="chip medium">${esc(s.detail || "down")}</span>`}</td>
       <td class="mono">${s.updates}</td></tr>`).join("") + `</table>`
     : `<div class="sub">no sources configured</div>`;
+}
+
+async function loadRib() {
+  const el = $("#rib-list");
+  if (!el) return;
+  const d = await api("/rib/prefixes?limit=500").catch(() => null);
+  if (!d) { el.innerHTML = `<div class="sub">unavailable</div>`; return; }
+  $("#rib-count").textContent = `(${d.count}${d.truncated ? "+" : ""})`;
+  el.innerHTML = d.prefixes.length
+    ? d.prefixes.map((p) => `<div>${esc(p)}</div>`).join("")
+    : `<div class="sub">none tracked yet</div>`;
 }
 
 async function loadFeed() {
@@ -234,7 +248,7 @@ function watchForm(w, done) {
   const isNew = !w;
   w = w || { prefix: "", asn: null, label: "", group: "", enabled: true,
     monitors: { hijack: true, visibility: true, newprefix: false, rpki: true,
-      path_neighbors: false, path_match: null } };
+      path_neighbors: false, moas: false, path_match: null } };
   const m = w.monitors || {};
   openModal(isNew ? "Add watch" : `Edit ${w.prefix}`, `
     <div class="form-row">
@@ -248,7 +262,7 @@ function watchForm(w, done) {
     <label><input type="checkbox" id="f-enabled" ${w.enabled ? "checked" : ""} style="width:auto"> enabled</label>
     <label>Monitors</label>
     <div class="checks">
-      ${["hijack", "visibility", "newprefix", "rpki", "path_neighbors"].map((k) => `
+      ${["hijack", "visibility", "newprefix", "rpki", "path_neighbors", "moas"].map((k) => `
         <label><input type="checkbox" class="f-mon" data-k="${k}" ${m[k] ? "checked" : ""}> ${k}</label>`).join("")}
     </div>
     <label>AS-path regex (optional)</label>
@@ -280,7 +294,7 @@ pages.alerts = async (main) => {
         <option value="open" selected>open</option><option value="acked">acked</option>
         <option value="silenced">silenced</option><option value="resolved">resolved</option></select>
       <select id="a-kind"><option value="">all kinds</option>
-        ${["hijack","visibility","newprefix","rpki","roa","path","misconfiguration"].map((k) => `<option>${k}</option>`).join("")}</select>
+        ${["hijack","visibility","newprefix","rpki","roa","path","moas","misconfiguration"].map((k) => `<option>${k}</option>`).join("")}</select>
       <input type="search" id="a-prefix" placeholder="prefix filter">
       <span class="spacer"></span>
       <button class="ghost" id="a-refresh">refresh</button>
@@ -546,7 +560,7 @@ pages.settings = async (main) => {
   const list = Array.isArray(notifiers) ? notifiers : (notifiers.notifiers || []);
   nEl.innerHTML = list.map((n) => `
     <div class="feed-item" style="display:flex;justify-content:space-between;align-items:center">
-      <span><b>${esc(n.name)}</b> <span class="sub">${esc(n.format)} &ge; ${esc(n.min_severity)}${n.secret ? " +sig" : ""}</span><br>
+      <span><b>${esc(n.name)}</b> <span class="sub">${esc(n.format)} &ge; ${esc(n.min_severity)}${n.groups?.length ? " [" + esc(n.groups.join(",")) + "]" : ""}${n.secret ? " +sig" : ""}</span><br>
       <span class="mono sub">${esc(n.url)}</span></span>
       <span>
         <button class="ghost small" data-n tog="${n.id}" data-en="${n.enabled ? 0 : 1}">${n.enabled ? "disable" : "enable"}</button>
@@ -565,6 +579,7 @@ pages.settings = async (main) => {
             <option value="discord">discord</option><option value="text">text</option></select></div>
           <div><label>Min severity</label><select id="nn-sev">${SEV.map((s) => `<option${s === "info" ? " selected" : ""}>${s}</option>`).join("")}</select></div>
           <div><label>Secret (optional)</label><input id="nn-secret" type="password" placeholder="hmac key"></div>
+          <div><label>Groups (comma-sep, empty=all)</label><input id="nn-groups" placeholder="default, noc"></div>
         </div>
         <div style="margin-top:8px"><button class="ghost small" id="nn-add">+ Add notifier</button></div>
       </div>`;
@@ -573,7 +588,8 @@ pages.settings = async (main) => {
         await api("/notifiers", { method: "POST", body: {
           name: $("#nn-name").value.trim(), url: $("#nn-url").value.trim(),
           format: $("#nn-fmt").value, min_severity: $("#nn-sev").value,
-          secret: $("#nn-secret").value || null, enabled: true } });
+          secret: $("#nn-secret").value || null, enabled: true,
+          groups: $("#nn-groups").value.split(",").map((s) => s.trim()).filter(Boolean) } });
         toast("notifier added"); route();
       } catch (e) { toast(e.message, true); }
     };
@@ -585,7 +601,7 @@ pages.settings = async (main) => {
         await api(`/notifiers/${id}`, { method: "PUT", body: {
           name: cur.name, url: cur.url, format: cur.format,
           min_severity: cur.min_severity, secret: cur.secret,
-          enabled: b.dataset.en === "1" } });
+          groups: cur.groups || [], enabled: b.dataset.en === "1" } });
         route();
       } catch (e) { toast(e.message, true); }
     }));

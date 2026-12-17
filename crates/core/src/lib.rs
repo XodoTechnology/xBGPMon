@@ -201,6 +201,9 @@ pub struct WatchMonitors {
     pub newprefix: bool,
     pub rpki: bool,
     pub path_neighbors: bool,
+    /// MOAS: alert when a watched prefix shows >=2 qualifying origins.
+    #[serde(default)]
+    pub moas: bool,
     /// Custom AS-path regex (monitorPath equivalent).
     pub path_match: Option<String>,
 }
@@ -213,6 +216,7 @@ impl Default for WatchMonitors {
             newprefix: false,
             rpki: true,
             path_neighbors: false,
+            moas: false,
             path_match: None,
         }
     }
@@ -365,6 +369,9 @@ pub struct Notifier {
     pub format: String,
     /// Minimum severity that triggers this notifier.
     pub min_severity: Severity,
+    /// Alert groups this notifier accepts; empty = all groups.
+    #[serde(default)]
+    pub groups: Vec<String>,
     pub enabled: bool,
     pub created_at: String,
 }

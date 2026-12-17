@@ -59,7 +59,17 @@ impl NotifierHub {
         tokio::spawn(async move {
             let notifiers = list.read().await.clone();
             for n in notifiers.into_iter().filter(|n| {
-                n.enabled && alert.severity.rank() >= n.min_severity.rank()
+                if !n.enabled || alert.severity.rank() < n.min_severity.rank() {
+                    return false;
+                }
+                // group routing: empty list = all groups; otherwise the
+                // alert's group must be listed.
+                n.groups.is_empty()
+                    || alert
+                        .group
+                        .as_ref()
+                        .map(|g| n.groups.iter().any(|x| x == g))
+                        .unwrap_or(false)
             }) {
                 let client = client.clone();
                 let alert = alert.clone();
@@ -197,6 +207,7 @@ mod tests {
             secret: None,
             format: fmt.into(),
             min_severity: xbgpmon_core::Severity::Info,
+            groups: Vec::new(),
             enabled: true,
             created_at: String::new(),
         }

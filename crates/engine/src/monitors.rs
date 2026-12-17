@@ -30,6 +30,8 @@ pub struct MonitorParams {
     pub asn_monitor_asns: Vec<u32>,
     /// path neighbors: peers needed to confirm a new neighbor
     pub path_min_peers: u32,
+    /// moas: peers each extra origin needs before alerting
+    pub moas_min_peers: u32,
     /// visibility sweep interval (seconds)
     pub visibility_interval_secs: u64,
 }
@@ -45,6 +47,7 @@ impl MonitorParams {
             rpki_check_uncovered: false,
             asn_monitor_asns: Vec::new(),
             path_min_peers: 3,
+            moas_min_peers: 2,
             visibility_interval_secs: 60,
         };
         for m in instances.iter().filter(|m| m.enabled) {
@@ -90,6 +93,11 @@ impl MonitorParams {
                 "path_neighbors" => {
                     if let Some(v) = g("threshold_min_peers").or(g("min_peers")) {
                         p.path_min_peers = v as u32;
+                    }
+                }
+                "moas" => {
+                    if let Some(v) = g("threshold_min_peers").or(g("min_peers")) {
+                        p.moas_min_peers = v as u32;
                     }
                 }
                 _ => {}
@@ -226,6 +234,47 @@ pub async fn on_event(ctx: &MonCtx<'_>, ev: &BgpEvent, matching: &[i64]) -> Vec<
                         }
                     }
                 }
+            }
+        }
+
+        // ---------- moas ----------
+        // Multiple origin ASNs for the same prefix, each corroborated
+        // by >= moas_min_peers peers (syncing sources excluded).
+        if w.monitors.moas && ev.kind == EventKind::Announce {
+            let origins = ctx.rib.origins_for_filtered(ev.prefix, &syncing);
+            let minp = params.moas_min_peers as usize;
+            let mut qualifying: Vec<(u32, usize)> = origins
+                .into_iter()
+                .filter(|(_, c)| *c >= minp)
+                .collect();
+            qualifying.sort_by_key(|(o, _)| *o);
+            if qualifying.len() >= 2 {
+                let expected = w.asn.filter(|e| qualifying.iter().any(|(o, _)| o == e));
+                let others: Vec<u32> = qualifying
+                    .iter()
+                    .map(|(o, _)| *o)
+                    .filter(|o| Some(*o) != expected)
+                    .collect();
+                let origin_list: Vec<String> =
+                    qualifying.iter().map(|(o, c)| format!("AS{o}({c}p)")).collect();
+                out.push(alert(
+                    "moas",
+                    Severity::Medium,
+                    Some(w),
+                    Some(ev.prefix.text()),
+                    others.first().copied(),
+                    format!(
+                        "Multiple origins for {}: {}",
+                        ev.prefix.text(),
+                        origin_list.join(", ")
+                    ),
+                    json!({
+                        "origins": qualifying.iter().map(|(o,c)| json!({"asn":o,"peers":c})).collect::<Vec<_>>(),
+                        "expected_asn": expected,
+                        "watch_prefix": w.prefix,
+                    }),
+                    format!("moas:{}:{}", w.id, ev.prefix.text()),
+                ));
             }
         }
 
@@ -537,8 +586,9 @@ pub async fn visibility_sweep(
 /// Called periodically; checks current rib/roa state for open dedup
 /// prefixes. Cheap approximation: resolve hijack alerts when the bad
 /// (prefix,origin) peer count drops to 0.
-pub fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> Vec<String> {
+pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> Vec<String> {
     let syncing = ctx.rib.syncing_sources();
+    let moas_min_peers = ctx.state.params.read().await.moas_min_peers as usize;
     let mut out = Vec::new();
     for (dedup, prefix_text) in open_keys {
         // dedup formats: "hijack:{wid}:{prefix}:{asn}", "rpki:{prefix}:{asn}:invalid"
@@ -570,6 +620,32 @@ pub fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> Vec<St
                 parts[2].parse::<u32>().ok(),
             ) {
                 if ctx.roas.rov(&p, o) == Rov::Valid {
+                    out.push(dedup.clone());
+                }
+            }
+        } else if parts.first() == Some(&"moas") && parts.len() >= 3 {
+            // dedup "moas:{wid}:{prefix}" -- resolve when the watch is
+            // gone/disabled/moas-off, or qualifying origins drop < 2
+            if let Some(p) = xbgpmon_core::Prefix::parse(parts[2]) {
+                let wid: i64 = parts[1].parse().unwrap_or(0);
+                let watch_ok = ctx
+                    .watches
+                    .get(&wid)
+                    .map(|w| {
+                        let w = w.value();
+                        w.enabled && w.monitors.moas
+                    })
+                    .unwrap_or(false);
+                let qualifying = if watch_ok {
+                    ctx.rib
+                        .origins_for_filtered(p, &syncing)
+                        .values()
+                        .filter(|c| **c >= moas_min_peers)
+                        .count()
+                } else {
+                    0
+                };
+                if qualifying < 2 {
                     out.push(dedup.clone());
                 }
             }

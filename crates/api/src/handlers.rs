@@ -261,6 +261,7 @@ pub struct NotifierBody {
     pub secret: Option<String>,
     pub format: Option<String>,
     pub min_severity: Option<String>,
+    pub groups: Option<Vec<String>>,
     pub enabled: Option<bool>,
 }
 
@@ -283,6 +284,13 @@ fn notifier_from_body(id: i64, created_at: String, name: String, b: NotifierBody
         secret: b.secret.filter(|s| !s.is_empty()),
         format,
         min_severity,
+        groups: b
+            .groups
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect(),
         enabled: b.enabled.unwrap_or(true),
         created_at,
     })

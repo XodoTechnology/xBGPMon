@@ -27,6 +27,9 @@ single-binary HTTP+WebSocket API.
   - `rpki` -- RFC 6483 invalid / uncovered announcements via live RTR
   - `roa` -- ROA-set diffs affecting watched prefixes
   - `path` -- AS-path regex match and new upstream-neighbor detection
+  - `moas` -- multiple origin ASNs for one prefix, each corroborated
+    by `moas_min_peers` peers (default 2; set via a `moas` monitor
+    instance's `threshold_min_peers`)
   - `misconfiguration` (asn monitor) -- monitored ASNs announcing
     prefixes with no covering IRR route object (`/api/route`)
 - **Alert pipeline**: dedup keys, severity, ack/silence/resolve,
@@ -94,6 +97,7 @@ See `xbgpmon.toml.example`. Key knobs:
 | monitorNewPrefix | `newprefix` watch flag |
 | monitorAS | `asn` monitor instance (`asns[]`) |
 | monitorPath / path-neighbors | `path_match` / `path_neighbors` watch flags |
+| monitorMOAS | `moas` watch flag |
 | monitorRPIC/RPKI | `rpki` watch flag over live RTR ROA set |
 | monitorROAS | `roa` monitor instance (periodic ROA diff) |
 

@@ -177,9 +177,22 @@ impl Rib {
 
     /// Origins currently seen for `prefix` -> peer count.
     pub fn origins_for(&self, prefix: Prefix) -> HashMap<u32, usize> {
+        self.origins_for_filtered(prefix, &[])
+    }
+
+    /// origins_for skipping sources currently in snapshot-sync (same
+    /// exclusion semantics as peer_count).
+    pub fn origins_for_filtered(
+        &self,
+        prefix: Prefix,
+        skip_sources: &[String],
+    ) -> HashMap<u32, usize> {
         let mut m: HashMap<u32, usize> = HashMap::new();
         if let Some(set) = self.by_prefix.get(&prefix) {
             for (src, coll) in set.iter() {
+                if skip_sources.iter().any(|s| s == src) {
+                    continue;
+                }
                 let key = (src.clone(), coll.clone(), prefix);
                 if let Some(slot) = self.slots.get(&key) {
                     for p in slot.peers.values() {
@@ -249,5 +262,36 @@ impl Rib {
         v.sort();
         v.truncate(limit);
         v
+    }
+
+    /// All tracked prefixes as Prefix values (uncapped; for sweeps).
+    pub fn tracked_vec(&self) -> Vec<Prefix> {
+        self.tracked_set.iter().map(|p| *p).collect()
+    }
+
+    /// Distinct origins for `prefix` with one representative AS path
+    /// each, skipping `skip_sources` (snapshot-syncing). Bounded by the
+    /// number of origins, not peers.
+    pub fn origin_paths(&self, prefix: Prefix, skip_sources: &[String]) -> Vec<(u32, AsPath)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        if let Some(set) = self.by_prefix.get(&prefix) {
+            for (src, coll) in set.iter() {
+                if skip_sources.iter().any(|s| s == src) {
+                    continue;
+                }
+                let key = (src.clone(), coll.clone(), prefix);
+                if let Some(slot) = self.slots.get(&key) {
+                    for p in slot.peers.values() {
+                        if let Some(o) = p.origin {
+                            if seen.insert(o) {
+                                out.push((o, p.path.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
