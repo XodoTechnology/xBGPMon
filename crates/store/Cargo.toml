@@ -16,3 +16,4 @@ thiserror.workspace = true
 tracing.workspace = true
 argon2 = "0.5"
 rand = "0.8"
+sha2 = "0.10"

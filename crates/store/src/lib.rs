@@ -23,6 +23,17 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// API key metadata returned to its owner (never the key itself).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ApiKeyInfo {
+    pub id: i64,
+    /// Last 4 chars of the plaintext key, for display only.
+    pub hint: String,
+    pub name: String,
+    pub created_at: String,
+    pub last_used: Option<String>,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -162,6 +173,7 @@ impl Store {
         // column was added (CREATE TABLE IF NOT EXISTS won't alter).
         for ddl in [
             "ALTER TABLE notifiers ADD COLUMN groups TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE api_keys ADD COLUMN hint TEXT NOT NULL DEFAULT ''",
         ] {
             if let Err(e) = conn.execute_batch(ddl) {
                 if !e.to_string().contains("duplicate column") {
@@ -169,6 +181,7 @@ impl Store {
                 }
             }
         }
+        migrate_api_keys(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -225,18 +238,49 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let monitors = serde_json::to_string(&w.monitors)?;
         let c = self.lock();
-        let existing: Option<i64> = c
-            .query_row(
+        // w.id != 0 means "update THIS row" (PUT /watches/{id}); the
+        // prefix UNIQUE constraint must not silently retarget the
+        // write at a different watch. w.id == 0 keeps the historic
+        // upsert-by-prefix semantics used by POST and bulk import.
+        let existing: Option<i64> = if w.id != 0 {
+            let row: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM watches WHERE id=?1",
+                    params![w.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if row.is_none() {
+                return Err(StoreError::Msg(format!("watch {} not found", w.id)));
+            }
+            let clash: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM watches WHERE prefix=?1 AND id != ?2",
+                    params![w.prefix, w.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if clash.is_some() {
+                return Err(StoreError::Msg(format!(
+                    "prefix {} is already watched",
+                    w.prefix
+                )));
+            }
+            Some(w.id)
+        } else {
+            c.query_row(
                 "SELECT id FROM watches WHERE prefix=?1",
                 params![w.prefix],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()?
+        };
         let id = if let Some(id) = existing {
             c.execute(
-                "UPDATE watches SET asn=?2,label=?3,grp=?4,monitors=?5,enabled=?6,updated_at=?7 WHERE id=?1",
+                "UPDATE watches SET prefix=?2,asn=?3,label=?4,grp=?5,monitors=?6,enabled=?7,updated_at=?8 WHERE id=?1",
                 params![
                     id,
+                    w.prefix,
                     w.asn.map(|v| v as i64),
                     w.label,
                     w.group,
@@ -285,17 +329,46 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let params = serde_json::to_string(&m.params)?;
         let c = self.lock();
-        let existing: Option<i64> = c
-            .query_row(
+        // Same id-vs-name keying rule as watches: m.id != 0 updates
+        // that row and the name must not collide with another
+        // monitor; m.id == 0 upserts by name.
+        let existing: Option<i64> = if m.id != 0 {
+            let row: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM monitors WHERE id=?1",
+                    params![m.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if row.is_none() {
+                return Err(StoreError::Msg(format!("monitor {} not found", m.id)));
+            }
+            let clash: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM monitors WHERE name=?1 AND id != ?2",
+                    params![m.name, m.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if clash.is_some() {
+                return Err(StoreError::Msg(format!(
+                    "monitor name '{}' is taken",
+                    m.name
+                )));
+            }
+            Some(m.id)
+        } else {
+            c.query_row(
                 "SELECT id FROM monitors WHERE name=?1",
                 params![m.name],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()?
+        };
         let id = if let Some(id) = existing {
             c.execute(
-                "UPDATE monitors SET kind=?2,channel=?3,enabled=?4,params=?5,updated_at=?6 WHERE id=?1",
-                params![id, m.kind, m.channel, m.enabled as i64, params, now],
+                "UPDATE monitors SET name=?2,kind=?3,channel=?4,enabled=?5,params=?6,updated_at=?7 WHERE id=?1",
+                params![id, m.name, m.kind, m.channel, m.enabled as i64, params, now],
             )?;
             id
         } else {
@@ -338,18 +411,47 @@ impl Store {
     pub fn upsert_notifier(&self, n: &mut Notifier) -> Result<i64> {
         let now = Utc::now().to_rfc3339();
         let c = self.lock();
-        let existing: Option<i64> = c
-            .query_row(
+        // n.id != 0 updates that row (name must be free of other
+        // rows); n.id == 0 upserts by name.
+        let existing: Option<i64> = if n.id != 0 {
+            let row: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM notifiers WHERE id=?1",
+                    params![n.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if row.is_none() {
+                return Err(StoreError::Msg(format!("notifier {} not found", n.id)));
+            }
+            let clash: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM notifiers WHERE name=?1 AND id != ?2",
+                    params![n.name, n.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if clash.is_some() {
+                return Err(StoreError::Msg(format!(
+                    "notifier name '{}' is taken",
+                    n.name
+                )));
+            }
+            Some(n.id)
+        } else {
+            c.query_row(
                 "SELECT id FROM notifiers WHERE name=?1",
                 params![n.name],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()?
+        };
         let id = if let Some(id) = existing {
             c.execute(
-                "UPDATE notifiers SET url=?2,secret=?3,fmt=?4,min_severity=?5,groups=?6,enabled=?7 WHERE id=?1",
+                "UPDATE notifiers SET name=?2,url=?3,secret=?4,fmt=?5,min_severity=?6,groups=?7,enabled=?8 WHERE id=?1",
                 params![
                     id,
+                    n.name,
                     n.url,
                     n.secret,
                     n.format,
@@ -499,7 +601,12 @@ impl Store {
         if let Some(id) = existing {
             c.execute(
                 "UPDATE alerts SET last_seen=?2, count=count+1,
-                    severity=CASE WHEN ?3='critical' OR (severity='high' AND ?3='high') THEN severity ELSE ?3 END,
+                    severity=CASE
+                        WHEN ?3='critical' OR severity='critical' THEN 'critical'
+                        WHEN ?3='high' OR severity='high' THEN 'high'
+                        WHEN ?3='medium' OR severity='medium' THEN 'medium'
+                        WHEN ?3='low' OR severity='low' THEN 'low'
+                        ELSE 'info' END,
                     detail=?4, summary=?5
                  WHERE id=?1",
                 params![
@@ -589,6 +696,32 @@ impl Store {
         Ok(c.execute(
             "DELETE FROM alerts WHERE state='resolved' AND last_seen < ?1",
             params![cutoff],
+        )? as u64)
+    }
+
+    /// Delete expired sessions (expiry is checked at read time, but
+    /// rows would otherwise accumulate forever).
+    pub fn purge_expired_sessions(&self) -> Result<u64> {
+        let c = self.lock();
+        Ok(c.execute(
+            "DELETE FROM sessions WHERE expires_at < ?1",
+            params![Utc::now().to_rfc3339()],
+        )? as u64)
+    }
+
+    /// Delete webhook_queue rows that are done with: delivered rows
+    /// older than `delivered_days`, dead-lettered rows older than
+    /// `dead_days` (dead rows are kept briefly for inspection).
+    pub fn purge_webhook_queue(&self, delivered_days: i64, dead_days: i64) -> Result<u64> {
+        let now = Utc::now();
+        let delivered_cut = (now - chrono::Duration::days(delivered_days)).to_rfc3339();
+        let dead_cut = (now - chrono::Duration::days(dead_days)).to_rfc3339();
+        let c = self.lock();
+        Ok(c.execute(
+            "DELETE FROM webhook_queue WHERE \
+             (delivered_at IS NOT NULL AND delivered_at < ?1) OR \
+             (dead=1 AND created_at < ?2)",
+            params![delivered_cut, dead_cut],
         )? as u64)
     }
 
@@ -778,49 +911,70 @@ impl Store {
         Ok(())
     }
 
+    /// Store an API key. Only the SHA-256 hash is persisted; the
+    /// plaintext is shown to the caller exactly once at creation.
+    /// `hint` keeps the last 4 chars of the plaintext so the UI can
+    /// show a recognizable suffix without exposing the key.
     pub fn create_api_key(&self, key: &str, user_id: i64, name: &str) -> Result<()> {
         let c = self.lock();
+        let hint = key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>();
         c.execute(
-            "INSERT INTO api_keys(key,user_id,name,created_at) VALUES(?1,?2,?3,?4)",
-            params![key, user_id, name, Utc::now().to_rfc3339()],
+            "INSERT INTO api_keys(key,hint,user_id,name,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![
+                hash_api_key(key),
+                hint,
+                user_id,
+                name,
+                Utc::now().to_rfc3339()
+            ],
         )?;
         Ok(())
     }
 
     pub fn api_key_user(&self, key: &str) -> Result<Option<User>> {
         let c = self.lock();
+        let hash = hash_api_key(key);
         let row = c
             .query_row(
                 "SELECT u.* FROM api_keys k JOIN users u ON u.id=k.user_id WHERE k.key=?1",
-                params![key],
+                params![hash],
                 user_row,
             )
             .optional()?;
         if row.is_some() {
             let _ = c.execute(
                 "UPDATE api_keys SET last_used=?1 WHERE key=?2",
-                params![Utc::now().to_rfc3339(), key],
+                params![Utc::now().to_rfc3339(), hash],
             );
         }
         Ok(row)
     }
 
-    pub fn list_api_keys(&self, user_id: i64) -> Result<Vec<(String, String, String)>> {
+    /// API keys visible to their owner: row id (for revoke), display
+    /// hint, name, timestamps. The key material itself is never
+    /// returned after creation.
+    pub fn list_api_keys(&self, user_id: i64) -> Result<Vec<ApiKeyInfo>> {
         let c = self.lock();
         let mut st = c.prepare(
-            "SELECT key,name,created_at FROM api_keys WHERE user_id=?1 ORDER BY created_at",
+            "SELECT rowid,hint,name,created_at,last_used FROM api_keys WHERE user_id=?1 ORDER BY created_at",
         )?;
         let rows = st.query_map(params![user_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok(ApiKeyInfo {
+                id: r.get(0)?,
+                hint: r.get(1)?,
+                name: r.get(2)?,
+                created_at: r.get(3)?,
+                last_used: r.get(4)?,
+            })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn delete_api_key(&self, key: &str, user_id: i64) -> Result<bool> {
+    pub fn delete_api_key(&self, id: i64, user_id: i64) -> Result<bool> {
         let c = self.lock();
         Ok(c.execute(
-            "DELETE FROM api_keys WHERE key=?1 AND user_id=?2",
-            params![key, user_id],
+            "DELETE FROM api_keys WHERE rowid=?1 AND user_id=?2",
+            params![id, user_id],
         )? > 0)
     }
 
@@ -874,7 +1028,13 @@ impl Store {
         Argon2::default()
             .hash_password(password.as_bytes(), &salt)
             .map(|h| h.to_string())
-            .unwrap_or_else(|_| format!("!{}", password)) // never happens; keeps API total
+            .unwrap_or_else(|_| {
+                // Only reachable on OS RNG failure. Store a
+                // well-formed but unusable PHC string: the account
+                // simply cannot log in, and no plaintext-equivalent
+                // marker is persisted.
+                "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGFzaGFzaGFzaA".to_string()
+            })
     }
 
     pub fn verify_password(hash: &str, password: &str) -> bool {
@@ -994,6 +1154,48 @@ fn alert_row(r: &Row) -> rusqlite::Result<Alert> {
     })
 }
 
+/// SHA-256 of an API key, stored instead of the key itself. API
+/// keys are high-entropy random tokens, so a fast hash (not argon2)
+/// is the right tool: lookup stays O(1) on the PRIMARY KEY.
+fn hash_api_key(key: &str) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(key.as_bytes());
+    let digest = h.finalize();
+    let mut s = String::with_capacity(7 + 64);
+    s.push_str("sha256:");
+    for b in digest {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+/// One-time migration: rewrite any plaintext api_keys rows to their
+/// hashed form. Runs at open() while the plaintext is still
+/// available; afterwards lookups are hash-only.
+fn migrate_api_keys(conn: &Connection) -> Result<()> {
+    let mut st = conn.prepare("SELECT rowid,key FROM api_keys WHERE key NOT LIKE 'sha256:%'")?;
+    let rows: Vec<(i64, String)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(st);
+    for (rowid, plain) in rows {
+        let hint: String = plain
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        conn.execute(
+            "UPDATE api_keys SET key=?1, hint=?2 WHERE rowid=?3",
+            params![hash_api_key(&plain), hint, rowid],
+        )?;
+    }
+    Ok(())
+}
+
 /// Generate a URL-safe random token (sessions / API keys).
 pub fn random_token(bytes: usize) -> String {
     use rand::RngCore;
@@ -1063,5 +1265,143 @@ mod tests {
         assert_eq!(n, 1);
         assert!(s.get_alert(resolved.id).unwrap().is_none());
         assert!(s.get_alert(open.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn alert_severity_never_downgrades() {
+        let s = Store::open(":memory:").unwrap();
+        let mut a = alert("k-sev");
+        a.severity = Severity::Critical;
+        s.raise_alert(&a).unwrap();
+        a.severity = Severity::Low;
+        let (bumped, is_bump) = s.raise_alert(&a).unwrap();
+        assert!(is_bump);
+        assert_eq!(bumped.severity, Severity::Critical);
+    }
+
+    fn watch(prefix: &str) -> Watch {
+        Watch {
+            id: 0,
+            prefix: prefix.into(),
+            pfx: None,
+            asn: None,
+            label: None,
+            group: None,
+            monitors: WatchMonitors::default(),
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn watch_upsert_keys_by_id_when_set() {
+        let s = Store::open(":memory:").unwrap();
+        let mut a = watch("10.0.0.0/24");
+        let id_a = s.upsert_watch(&mut a).unwrap();
+        let mut b = watch("10.0.1.0/24");
+        let id_b = s.upsert_watch(&mut b).unwrap();
+        assert_ne!(id_a, id_b);
+
+        // id-keyed update may change the prefix freely
+        let mut upd = watch("10.0.2.0/24");
+        upd.id = id_a;
+        upd.label = Some("renamed".into());
+        assert_eq!(s.upsert_watch(&mut upd).unwrap(), id_a);
+        assert_eq!(s.get_watch(id_a).unwrap().unwrap().prefix, "10.0.2.0/24");
+
+        // but not onto a prefix another watch owns
+        let mut clash = watch("10.0.1.0/24");
+        clash.id = id_a;
+        assert!(s.upsert_watch(&mut clash).is_err());
+
+        // unknown id errors instead of silently inserting
+        let mut ghost = watch("10.9.9.0/24");
+        ghost.id = 9999;
+        assert!(s.upsert_watch(&mut ghost).is_err());
+        assert_eq!(s.list_watches(true).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn api_keys_hashed_and_revocable() {
+        let s = Store::open(":memory:").unwrap();
+        let uid = s
+            .create_user("u1", &Store::hash_password("pw"), "user")
+            .unwrap();
+        s.create_api_key("sekret-token-1234", uid, "ci").unwrap();
+
+        // plaintext still authenticates
+        assert!(s.api_key_user("sekret-token-1234").unwrap().is_some());
+        assert!(s.api_key_user("wrong").unwrap().is_none());
+
+        // list exposes only the display hint and row id
+        let keys = s.list_api_keys(uid).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].hint, "1234");
+        assert_eq!(keys[0].name, "ci");
+
+        assert!(s.delete_api_key(keys[0].id, uid).unwrap());
+        assert!(s.api_key_user("sekret-token-1234").unwrap().is_none());
+    }
+
+    #[test]
+    fn api_key_plaintext_rows_migrate() {
+        use rusqlite::Connection;
+        let path = std::env::temp_dir().join(format!("xbm-keymig-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            // legacy schema: no hint column, plaintext key material
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE api_keys(key TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+                    name TEXT NOT NULL, created_at TEXT NOT NULL, last_used TEXT);
+                 INSERT INTO api_keys VALUES('plain-token-1234',1,'old','2024-01-01',NULL);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(path.to_str().unwrap()).unwrap();
+        let uid = s
+            .create_user("u1", &Store::hash_password("pw"), "user")
+            .unwrap();
+        assert_eq!(uid, 1);
+
+        // migrated row authenticates by plaintext and stores only a hash
+        assert!(s.api_key_user("plain-token-1234").unwrap().is_some());
+        let keys = s.list_api_keys(uid).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].hint, "1234");
+
+        let c = Connection::open(&path).unwrap();
+        let stored: String = c
+            .query_row("SELECT key FROM api_keys", [], |r| r.get(0))
+            .unwrap();
+        assert!(stored.starts_with("sha256:"));
+        assert!(!stored.contains("plain-token"));
+        drop(c);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn purges_sessions_and_webhook_queue() {
+        let s = Store::open(":memory:").unwrap();
+        let uid = s
+            .create_user("u1", &Store::hash_password("pw"), "user")
+            .unwrap();
+        s.create_session("tok-expired", uid, -10).unwrap();
+        s.create_session("tok-live", uid, 3600).unwrap();
+        assert_eq!(s.purge_expired_sessions().unwrap(), 1);
+        assert!(s.session_user("tok-live").unwrap().is_some());
+
+        // pending deliveries are never purged; delivered/dead are
+        s.enqueue_webhook(1, "{}", "application/json", 0).unwrap();
+        assert_eq!(s.purge_webhook_queue(-1, -1).unwrap(), 0);
+        s.webhook_delivered(1).unwrap();
+        assert_eq!(s.purge_webhook_queue(-1, -1).unwrap(), 1);
+
+        s.enqueue_webhook(1, "{}", "application/json", 0).unwrap();
+        s.webhook_retry(2, 8, 0, "boom", true).unwrap();
+        assert_eq!(s.purge_webhook_queue(-1, -1).unwrap(), 1);
+        let (pending, dead) = s.webhook_queue_stats().unwrap();
+        assert_eq!((pending, dead), (0, 0));
     }
 }

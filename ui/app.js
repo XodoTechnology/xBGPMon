@@ -562,10 +562,10 @@ pages.settings = async (main) => {
   // keys
   const kEl = $("#keys");
   if (state.user) {
-    kEl.innerHTML = (keys.keys || []).map(([k, name]) =>
+    kEl.innerHTML = (keys.keys || []).map((k) =>
       `<div class="feed-item" style="display:flex;justify-content:space-between">
-        <span class="mono">${esc(name)} <span class="sub">${esc(k.slice(0, 12))}…</span></span>
-        <button class="danger small" data-kdel="${esc(k)}">revoke</button></div>`).join("") +
+        <span class="mono">${esc(k.name)} <span class="sub">…${esc(k.hint || "")}</span></span>
+        <button class="danger small" data-kdel="${k.id}">revoke</button></div>`).join("") +
       `<div style="margin-top:10px"><button class="ghost small" id="k-new">+ New API key</button></div>`;
     $("#k-new").onclick = async () => {
       const d = await api("/keys", { method: "POST", body: { name: "key-" + Date.now() } });
