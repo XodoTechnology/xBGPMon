@@ -63,6 +63,15 @@ impl Counters {
     }
 }
 
+/// Rolling event-rate state, rotated once per ticker second.
+#[derive(Default)]
+struct Rates {
+    per_sec: (f64, f64, f64),
+    /// Last ~60 per-second (total, announce, withdraw) counts.
+    window: std::collections::VecDeque<(u64, u64, u64)>,
+    last_event_at: Option<String>,
+}
+
 struct SourceRt {
     status: SourceStatus,
     #[allow(dead_code)]
@@ -85,8 +94,10 @@ struct Inner {
     monitored_asns: DashSet<u32>,
     sources: DashMap<String, SourceRt>,
     counters: Counters,
-    /// per-second rates (updates, announces, withdrawals)
-    rates: Mutex<(f64, f64, f64)>,
+    /// Rolling event stats: instantaneous per-second rates plus a
+    /// ~60s count window and the last event timestamp. Per-second
+    /// rates alone read as zero on quiet feeds.
+    rates: Mutex<Rates>,
     /// visibility "bad since" timestamps keyed by watch id
     vis_bad: DashMap<i64, i64>,
     /// last ROA signature per watch for roa-diff alerts
@@ -185,7 +196,7 @@ impl Engine {
             monitored_asns: asn_monitor_asns(&monitors),
             sources: DashMap::new(),
             counters: Counters::default(),
-            rates: Mutex::new((0.0, 0.0, 0.0)),
+            rates: Mutex::new(Rates::default()),
             vis_bad: DashMap::new(),
             last_roa_sig: DashMap::new(),
             broadcast,
@@ -247,7 +258,11 @@ impl Engine {
     }
 
     pub async fn stats(&self) -> EngineStats {
-        let (u, a, w) = *self.inner.rates.lock().unwrap();
+        let rates = self.inner.rates.lock().unwrap();
+        let (u, a, w) = rates.per_sec;
+        let min = rates.window.iter().fold((0u64, 0u64, 0u64), |acc, x| {
+            (acc.0 + x.0, acc.1 + x.1, acc.2 + x.2)
+        });
         let (open, total) = self.inner.store.count_alerts(None).unwrap_or((0, 0));
         let mut sources: Vec<SourceStatus> = self
             .inner
@@ -260,6 +275,13 @@ impl Engine {
             updates_per_sec: u,
             announces_per_sec: a,
             withdrawals_per_sec: w,
+            updates_total: self.inner.counters.total.load(Ordering::Relaxed),
+            announces_total: self.inner.counters.ann.load(Ordering::Relaxed),
+            withdrawals_total: self.inner.counters.wd.load(Ordering::Relaxed),
+            updates_last_min: min.0,
+            announces_last_min: min.1,
+            withdrawals_last_min: min.2,
+            last_event_at: rates.last_event_at.clone(),
             prefixes_tracked: self.inner.rib.tracked_count(),
             watches: self.inner.watches.len(),
             alerts_open: open as usize,
@@ -820,8 +842,18 @@ impl Inner {
                     let dt = last_stats.elapsed().as_secs_f64().max(0.001);
                     last_stats = Instant::now();
                     let (t, a, w) = inner.counters.take_window();
-                    *inner.rates.lock().unwrap() =
-                        (t as f64 / dt, a as f64 / dt, w as f64 / dt);
+                    {
+                        let mut rates = inner.rates.lock().unwrap();
+                        rates.per_sec = (t as f64 / dt, a as f64 / dt, w as f64 / dt);
+                        rates.window.push_back((t, a, w));
+                        while rates.window.len() > 60 {
+                            rates.window.pop_front();
+                        }
+                        if t > 0 {
+                            rates.last_event_at =
+                                Some(chrono::Utc::now().to_rfc3339());
+                        }
+                    }
 
                     stat_ticks += 1;
                     if stat_ticks % 5 == 0 {

@@ -346,6 +346,17 @@ pub struct EngineStats {
     pub updates_per_sec: f64,
     pub announces_per_sec: f64,
     pub withdrawals_per_sec: f64,
+    /// Lifetime event totals since engine start.
+    pub updates_total: u64,
+    pub announces_total: u64,
+    pub withdrawals_total: u64,
+    /// Events observed in the trailing ~60s window (per-second
+    /// rates are meaningless on quiet feeds).
+    pub updates_last_min: u64,
+    pub announces_last_min: u64,
+    pub withdrawals_last_min: u64,
+    /// Timestamp of the most recent BGP event (any source).
+    pub last_event_at: Option<String>,
     pub prefixes_tracked: usize,
     pub watches: usize,
     pub alerts_open: usize,

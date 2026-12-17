@@ -147,8 +147,10 @@ async function renderStats() {
   if (!st) { el.innerHTML = `<div class="card">stats unavailable</div>`; return; }
   state.stats = st;
   const cards = [
-    ["Updates/s", st.updates_per_sec.toFixed(0), "live BGP updates"],
-    ["Announces/s", st.announces_per_sec.toFixed(0), `${st.withdrawals_per_sec.toFixed(0)} withdrawals/s`],
+    ["Updates (60s)", String(st.updates_last_min ?? Math.round((st.updates_per_sec || 0) * 60)),
+      `${st.announces_last_min ?? "-"} announces, ${st.withdrawals_last_min ?? "-"} withdrawals`],
+    ["Events total", fmtNum(st.updates_total ?? 0),
+      st.last_event_at ? `last event ${ago(st.last_event_at)}` : "no events yet"],
     ["Tracked prefixes", st.prefixes_tracked, "in observed RIB"],
     ["Open alerts", st.alerts_open, `${st.alerts_total} total`],
     ["Watches", st.watches, "monitored prefixes"],
@@ -156,7 +158,16 @@ async function renderStats() {
   ];
   el.innerHTML = cards.map(([k, v, sub]) => `
     <div class="card"><div class="sub">${esc(k)}</div>
-      <div class="stat">${esc(v)}</div><div class="sub">${esc(sub)}</div></div>`).join("");
+      <div class="stat">${esc(v)}</div><div class="sub">${esc(sub)}</div></div>`).join("") +
+    (st.updates_last_min === 0 && (st.uptime_secs || 0) > 300
+      ? `<div class="sub" style="grid-column:1/-1;margin-top:6px">all feeds quiet right now -- stable prefixes emit few updates. Try a busier watch (e.g. a /8 or a frequently-changing anycast prefix) or check the Sources table for last-seen times.</div>`
+      : "");
+}
+function fmtNum(n) {
+  n = Number(n) || 0;
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(n);
 }
 function fmtUptime(s) {
   if (s < 60) return `${s}s`;
@@ -466,7 +477,12 @@ pages.monitors = async (main) => {
     <td>${esc(m.channel)}</td>
     <td>${m.enabled ? '<span style="color:var(--ok)">on</span>' : '<span class="sub">off</span>'}</td>
     <td class="mono sub" style="font-size:11px">${esc(JSON.stringify(m.params))}</td>
-    <td><button class="danger small" data-del="${m.id}">del</button></td></tr>`).join("");
+    <td style="white-space:nowrap"><button class="ghost small" data-edit='${esc(JSON.stringify(m))}'>edit</button>
+      <button class="danger small" data-del="${m.id}">del</button></td></tr>`).join("");
+  $$("#m-table [data-edit]").forEach((b) => (b.onclick = () => {
+    try { monitorForm(JSON.parse(b.dataset.edit), () => route()); }
+    catch (e) { toast(e.message, true); }
+  }));
   $$("#m-table [data-del]").forEach((b) => (b.onclick = async () => {
     if (!confirm("Delete monitor?")) return;
     try { await api(`/monitors/${b.dataset.del}`, { method: "DELETE" }); route(); }
@@ -477,6 +493,7 @@ pages.monitors = async (main) => {
 function monitorForm(m, done) {
   const isNew = !m;
   m = m || { name: "", kind: "hijack", channel: "default", enabled: true, params: {} };
+  window.__editingMonitor = m;
   openModal(isNew ? "Add monitor" : `Edit ${m.name}`, `
     <div class="form-row">
       <div><label>Name</label><input id="f-name" value="${esc(m.name)}"></div>
@@ -491,20 +508,29 @@ function monitorForm(m, done) {
       <div><label>Channel</label><input id="f-channel" value="${esc(m.channel || "default")}"></div>
       <div><label>&nbsp;</label><label style="color:var(--text)"><input type="checkbox" id="f-enabled" ${m.enabled ? "checked" : ""} style="width:auto"> enabled</label></div>
     </div>
-    <label>Params (JSON)</label>
-    <textarea id="f-params" rows="5" class="mono">${esc(JSON.stringify(m.params || {}, null, 2))}</textarea>
-    <div class="sub">hijack: threshold_min_peers; visibility: threshold_min_peers,
-      resolve_min_peers, confirm_seconds, interval_seconds; rpki: check_uncovered;
-      asn: asns[] or asn; path_neighbors: threshold_min_peers;
-      moas: threshold_min_peers; setmem: targets[] (ASNs like "13335" or set
-      names like "AS-CLOUDFLARE"), interval_seconds (default 900).
-      "Load recommended set" seeds sane defaults.</div>
+    <label>Params</label>
+    <div id="f-params-zone"></div>
+    <div class="sub" id="f-kind-hint"></div>
   `, async () => {
+    const kind = $("#f-kind").value;
     let params;
-    try { params = JSON.parse($("#f-params").value || "{}"); }
-    catch { throw new Error("params must be valid JSON"); }
+    const zone = $("#f-params-zone");
+    if (kind === "setmem") {
+      // dedicated fields: targets (comma-separated ASNs or set names)
+      // + check interval; everything else setmem needs is built here.
+      const targets = ($("#f-targets").value || "")
+        .split(",").map((s) => s.trim()).filter(Boolean);
+      const interval = parseInt($("#f-interval").value, 10);
+      if (!targets.length) throw new Error("at least one target required");
+      params = { targets };
+      if (Number.isFinite(interval) && interval > 0) params.interval_seconds = interval;
+    } else {
+      const raw = zone.querySelector("#f-params")?.value ?? "{}";
+      try { params = JSON.parse(raw || "{}"); }
+      catch { throw new Error("params must be valid JSON"); }
+    }
     const body = {
-      name: $("#f-name").value.trim(), kind: $("#f-kind").value,
+      name: $("#f-name").value.trim(), kind,
       channel: $("#f-channel").value.trim() || "default",
       enabled: $("#f-enabled").checked, params,
     };
@@ -512,6 +538,42 @@ function monitorForm(m, done) {
     else await api(`/monitors/${m.id}`, { method: "PUT", body });
     toast("monitor saved"); done();
   });
+  renderMonitorParams();
+  const kindSel = $("#f-kind");
+  if (kindSel) kindSel.onchange = renderMonitorParams;
+}
+
+/// Kind-aware params editor: setmem gets friendly fields, everything
+/// else keeps the raw JSON textarea. Also shows a per-kind hint.
+function renderMonitorParams() {
+  const kind = $("#f-kind")?.value;
+  const zone = $("#f-params-zone");
+  const hint = $("#f-kind-hint");
+  if (!zone || !hint) return;
+  const m = window.__editingMonitor;
+  const HINTS = {
+    hijack: "threshold_min_peers (default 3): peers needed before an origin mismatch alerts",
+    visibility: "threshold_min_peers, resolve_min_peers, confirm_seconds, interval_seconds",
+    rpki: "check_uncovered (bool): also alert when no ROA covers the prefix",
+    path_neighbors: "threshold_min_peers: min peers per path neighbor before tracking",
+    asn: "asns: [13335, ...] or asn: 13335 -- watch these ASNs wherever they appear",
+    moas: "threshold_min_peers (default 2): peers each origin needs to count as MOAS",
+    setmem: "IRR set membership: targets = ASNs (\"13335\") or set names (\"AS-CLOUDFLARE\"), interval_seconds (default 900, min 300)",
+  };
+  hint.textContent = HINTS[kind] || "params are passed through as JSON";
+  if (kind === "setmem") {
+    const p = m?.params || {};
+    zone.innerHTML = `
+      <label>Targets <span class="sub">(comma-separated: ASNs or IRR set names)</span></label>
+      <input id="f-targets" class="mono" placeholder="13335, AS-CLOUDFLARE, AS-PEER-STL" value="${esc((p.targets || []).join(", "))}">
+      <div class="form-row" style="margin-top:8px">
+        <div><label>Check interval (seconds, min 300)</label>
+          <input id="f-interval" type="number" min="300" value="${esc(p.interval_seconds || 900)}"></div>
+      </div>
+      <div class="sub" style="margin-top:6px">Alerts when an ASN joins/leaves IRR sets, or a set's member list changes. First check only records a baseline.</div>`;
+  } else {
+    zone.innerHTML = `<textarea id="f-params" rows="5" class="mono">${esc(JSON.stringify(m?.params || {}, null, 2))}</textarea>`;
+  }
 }
 
 /* ---------- lookup ---------- */
@@ -662,7 +724,8 @@ pages.settings = async (main) => {
           <dt>version</dt><dd>${esc(stats?.started_at ? "running" : "-")}</dd>
           <dt>uptime</dt><dd>${fmtUptime(stats?.uptime_secs || 0)}</dd>
           <dt>tracked prefixes</dt><dd>${stats?.prefixes_tracked ?? "-"}</dd>
-          <dt>updates/s</dt><dd>${(stats?.updates_per_sec || 0).toFixed(1)}</dd>
+          <dt>updates (60s)</dt><dd>${stats?.updates_last_min ?? "-"} (${stats?.updates_total ?? "-"} total)</dd>
+          <dt>last event</dt><dd>${stats?.last_event_at ? ago(stats.last_event_at) : "never"}</dd>
           <dt>sources</dt><dd>${(stats?.sources || []).map((s) => `${esc(s.name)}:${s.connected ? "up" : "down"}`).join(", ") || "-"}</dd>
         </dl></div>
       <div class="card"><h3>Account</h3><div id="acct"></div></div>
@@ -966,6 +1029,81 @@ function renderAuth(mode) {
     if (e.key === "Enter") $("#au-go").click();
   });
 }
+
+/* ---------- help ---------- */
+pages.help = async (main) => {
+  const sec = (title, body) => `<div class="card" style="margin-bottom:14px"><h3>${title}</h3>${body}</div>`;
+  const tbl = (head, rows) => `<table><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr>${rows.map((r) =>
+    `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`;
+  const code = (s) => `<code class="mono">${esc(s)}</code>`;
+
+  main.innerHTML = `
+    <div class="card" style="margin-bottom:14px"><h3>How it fits together</h3>
+      <div class="grid cols-2">
+        <div><b>Sources</b> <span class="sub">-- BGP data feeds (config file)</span><br>
+          <span class="sub">RIS Live websocket for real-time updates, irrd3.net feed for periodic observed-BGP polls, optional MRT dumps for full-table baselines.</span></div>
+        <div><b>Watches</b> <span class="sub">-- per-prefix checks you enable per watch</span><br>
+          <span class="sub">Each watch is a prefix + expected ASN + a set of check flags. Alerts fire when a check trips.</span></div>
+        <div><b>Monitors</b> <span class="sub">-- global periodic checks &amp; thresholds</span><br>
+          <span class="sub">Tuning knobs and ASN/set-level checks that are not tied to one prefix (e.g. IRR set membership).</span></div>
+        <div><b>Notifiers</b> <span class="sub">-- where alerts get delivered</span><br>
+          <span class="sub">Slack, Discord, Telegram, JSON webhook or plain text. Group + severity filters decide what each endpoint sees.</span></div>
+      </div></div>
+
+    ${sec("Watch check flags", tbl(["Flag", "What it does"], [
+      ["<b>hijack</b>", "Origin ASN changes away from the expected/first-seen ASN while the prefix is still announced"],
+      ["<b>visibility</b>", "Peer or origin count for the prefix drops below configured thresholds (flap/partial-outage detection)"],
+      ["<b>newprefix</b>", "A new more-specific prefix is announced under the watched prefix"],
+      ["<b>rpki</b>", "RPKI ROV returns Invalid for the watch ASN (optionally also NotFound via monitor params)"],
+      ["<b>roa</b>", "<i>always on</i> -- low-severity alert whenever the ROA set covering the watch changes"],
+      ["<b>path_neighbors</b>", "Tracks AS-path neighbors around the watched prefix's origins; alerts on unexpected new neighbors"],
+      ["<b>moas</b>", "Multiple origins each seen by enough peers (MOAS / possible hijack or legit anycast confusion)"],
+      ["<b>irr</b>", "IRR journal route/route6 object changes under the watched prefix (irrd3.net events feed)"],
+      ["<b>aspa</b>", "ASPA violations (RFC 9230): an AS in the path has an ASPA object but its upstream neighbor is not a declared provider"],
+      ["<b>path_match</b>", "Custom regex matched against the AS path (regex field in the watch form)"]
+    ]) + `<div class="sub" style="margin-top:8px">The <b>Recommended</b> preset enables hijack + visibility + rpki; <b>Security</b> adds moas, aspa and irr; <b>Full</b> enables everything.</div>`)}
+
+    ${sec("Monitor kinds", tbl(["Kind", "Purpose", "Params"], [
+      ["<b>hijack</b>", "Tune hijack sensitivity", code("threshold_min_peers")],
+      ["<b>visibility</b>", "Tune visibility thresholds + sweep interval", code("threshold_min_peers, resolve_min_peers, confirm_seconds, interval_seconds")],
+      ["<b>rpki</b>", "ROA coverage policy", code("check_uncovered: bool, threshold_min_peers")],
+      ["<b>path_neighbors</b>", "Neighbor tracking threshold", code("threshold_min_peers")],
+      ["<b>asn</b>", "Watch specific ASNs globally (asn monitor / misconfiguration alerts)", code("asns: [13335, ...]  or  asn: 13335")],
+      ["<b>moas</b>", "MOAS peer threshold", code("threshold_min_peers")],
+      ["<b>setmem</b>", "<b>IRR set membership</b> -- alerts when an ASN joins/leaves IRR sets or a set's member list changes", code("targets: [\"13335\", \"AS-CLOUDFLARE\"], interval_seconds (min 300, default 900)")]
+    ]) + `<div class="sub" style="margin-top:8px">setmem targets: bare numbers or "AS&lt;n&gt;" are looked up in reverse (which sets contain them); anything else is expanded as a set name (who it contains). The form has dedicated fields -- no JSON needed. First check only records a baseline; diffs after that alert.</div>`)}
+
+    ${sec("Notifiers", tbl(["Format", "Payload", "Setup"], [
+      ["<b>slack</b>", code('{"text": "..."}'), "Slack incoming-webhook URL"],
+      ["<b>discord</b>", code('{"content": "..."}'), "Discord webhook URL"],
+      ["<b>telegram</b>", code('{"chat_id": ..., "text": "..."}'), "url = https://api.telegram.org/bot&lt;TOKEN&gt; (from @BotFather), config.chat_id = your chat id, -100... group, or @channel"],
+      ["<b>json</b>", "full alert envelope", "any HTTP endpoint; verify with config.secret HMAC"],
+      ["<b>text</b>", "plain-text summary line", "any HTTP endpoint"]
+    ]) + `<div class="sub" style="margin-top:8px"><b>config.template</b> overrides the message text for chat formats with {var} placeholders: ` +
+      code("{severity} {kind} {state} {event} {prefix} {asn} {summary} {count} {group} {dedup_key} {first_seen} {last_seen}") + `</div>
+      <div class="sub">Other fields: <b>min_severity</b> filters by severity; <b>groups</b> (empty = all) matches the watch's group; <b>secret</b> adds an HMAC signature header.</div>`)}
+
+    ${sec("Alert kinds", tbl(["Kind", "Raised by"], [
+      ["hijack", "watch hijack flag"], ["visibility", "watch visibility flag + visibility sweep"],
+      ["newprefix", "watch newprefix flag"], ["rpki", "watch rpki flag"],
+      ["roa", "automatic ROA-diff sweep (all enabled watches)"], ["path", "path_neighbors + path_match"],
+      ["moas", "watch moas flag"], ["irr", "IRR journal watcher"], ["aspa", "watch aspa flag"],
+      ["misconfiguration", "asn monitor"], ["setmem", "setmem monitor"]
+    ]) + `<div class="sub" style="margin-top:8px">Alerts dedup on a key: repeats bump the count instead of flooding. Resolved alerts auto-clear when the condition clears (where applicable) or can be acked/silenced/resolved manually.</div>`)}
+
+    ${sec("Lookup page", `<div class="sub">Enter any prefix to see collector-observed BGP paths (origins, MOAS badge, ASPA stats), covering IRR route objects and local monitor state -- works for prefixes you do not watch. Add an ASN for an RPKI ROV check. Click any AS hop in a path to open the AS explorer (observed BGP + which IRR sets contain it).</div>`)}
+
+    ${sec("Auth & roles", `<div class="sub"><b>admin</b> can do everything incl. user management. <b>user</b> (read-only) can view all pages and change their own password / manage their own API keys, but cannot mutate watches, monitors, notifiers or other users. <b>require_auth</b> in the config gates every route incl. GETs; without it reads are open and only writes need login. API keys (Settings) work as Bearer tokens for scripts.</div>`)}
+
+    ${sec("Config file quick reference", `<div class="mono sub" style="font-size:12px;line-height:1.7">
+sources[] kinds: <b>ris_live</b> (params: url, subscription_mode=prefixes|all, collector host, moreSpecific passthrough),
+<b>irrd3_feed</b> (params: base_url, interval_secs, max_prefixes), <b>mrt_dump</b> (TABLE_DUMP_V2 snapshots).<br>
+Key options: <b>rtr_addr</b> + <b>rtr_addrs</b> (RFC 8210 ROA/ASPA sync, per-source serials), <b>irrd3_url</b>,
+<b>require_auth</b>, <b>bootstrap_admin_token</b>, <b>fadeoff_secs</b>, <b>notify_interval_secs</b>,
+<b>roa_snapshot_secs</b>, <b>alert_retention_days</b>, <b>update_repo</b> (GitHub slug for update checks).<br>
+Env overrides: XBGPMON_RTR_ADDR, XBGPMON_RTR_ADDRS.</div>`)}
+  `;
+};
 
 /* ---------------- router / ws ---------------- */
 function route() {
