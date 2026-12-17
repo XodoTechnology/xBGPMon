@@ -282,6 +282,7 @@ impl RoaSet {
     //   per ROA: afi u8 | pfx_len u8 | max_len u8 | asn u32 |
     //            start[16] | ta_len u8 | ta bytes
     //   n_aspas u32 | per ASPA: customer u32 | n_prov u16 | prov u32..
+    //   checksum u32 (FNV-1a over all preceding bytes)
 
     /// Serialize live ROAs + ASPAs + serial. ~25 bytes per ROA.
     pub fn export_snapshot(&self) -> Vec<u8> {
@@ -314,12 +315,14 @@ impl RoaSet {
                 out.extend_from_slice(&pr.to_be_bytes());
             }
         }
+        let sum = snapshot_checksum(&out);
+        out.extend_from_slice(&sum.to_be_bytes());
         out
     }
 
     /// Parse a snapshot produced by `export_snapshot`. Returns None on
-    /// any truncation/corruption (caller falls back to full sync).
-    /// Tries/index are rebuilt via `add_roa`.
+    /// checksum mismatch, truncation, or invalid fields (caller falls
+    /// back to full sync). Tries/index are rebuilt via `add_roa`.
     pub fn import_snapshot(data: &[u8]) -> Option<Self> {
         fn take<'a>(d: &'a [u8], o: &mut usize, n: usize) -> Option<&'a [u8]> {
             if *o + n > d.len() {
@@ -329,9 +332,16 @@ impl RoaSet {
             *o += n;
             Some(s)
         }
-        if data.len() < 8 || &data[..6] != b"XBROA1" {
+        if data.len() < 12 || &data[..6] != b"XBROA1" {
             return None;
         }
+        // Trailing u32 is the FNV-1a checksum of everything before it.
+        let body_len = data.len() - 4;
+        let expect = u32::from_be_bytes(data[body_len..].try_into().ok()?);
+        if snapshot_checksum(&data[..body_len]) != expect {
+            return None;
+        }
+        let data = &data[..body_len];
         if u16::from_be_bytes(data[6..8].try_into().ok()?) != 1 {
             return None;
         }
@@ -346,9 +356,21 @@ impl RoaSet {
             let afi = hdr[0];
             let len = hdr[1];
             let max_len = hdr[2];
+            let bits = match afi {
+                4 => 32u8,
+                6 => 128,
+                _ => return None,
+            };
+            if len > bits || max_len > bits {
+                return None;
+            }
             let asn = u32::from_be_bytes(hdr[3..7].try_into().ok()?);
             let mut start = [0u8; 16];
             start.copy_from_slice(&hdr[7..23]);
+            // Host bits must be zero for a canonical prefix; mask
+            // anyway so a hand-edited/corrupt file can't smuggle a
+            // non-canonical start into the trie.
+            let start = pfx::mask(&start, len, bits);
             let ta_len = hdr[23] as usize;
             let ta_bytes = take(data, &mut o, ta_len)?;
             let ta = if ta_len > 0 {
@@ -384,12 +406,25 @@ impl RoaSet {
     }
 }
 
+/// FNV-1a 32 checksum for snapshot integrity.
+fn snapshot_checksum(data: &[u8]) -> u32 {
+    let mut h = 0x811c9dc5u32;
+    for &b in data {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    h
+}
+
 /// Parse an ROA from irrd3's `/api/rov` vrps entries or `/api/roas`
 /// rows: {afi, prefix, max_len, asn} (+ optional ta, serial).
 pub fn roa_from_json(v: &serde_json::Value) -> Option<Roa> {
-    let afi = v.get("afi").and_then(|x| x.as_u64())? as u8;
     let prefix_text = v.get("prefix").and_then(|x| x.as_str())?;
     let pr = pfx::range(prefix_text)?;
+    // The prefix text is authoritative for the address family; a
+    // JSON "afi" field that disagrees with it is ignored rather than
+    // allowed to mix families.
+    let afi = pr.afi;
     Some(Roa {
         afi,
         prefix: pr.text,

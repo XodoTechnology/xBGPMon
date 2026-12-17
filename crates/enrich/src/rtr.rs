@@ -62,17 +62,26 @@ impl RtrClient {
         self
     }
 
-    /// Run forever; reconnects with backoff on failure.
+    /// Run forever; reconnects with backoff on failure. Falls back
+    /// from RTR v2 (RFC 9230 ASPA) to v1 (RFC 8210) when the server
+    /// rejects the version.
     pub async fn run(&self) {
         let mut backoff = Duration::from_secs(2);
+        let mut version = 2u8;
         loop {
-            match self.session().await {
+            match self.session(version).await {
                 Ok(()) => {
                     backoff = Duration::from_secs(2);
                     info!("rtr: session ended, reconnecting");
                 }
                 Err(e) => {
-                    warn!("rtr: session error: {e:#}");
+                    let msg = format!("{e:#}");
+                    if version == 2 && msg.contains("version rejected") {
+                        warn!("rtr: {} -- retrying as v1", msg);
+                        version = 1;
+                        continue;
+                    }
+                    warn!("rtr: session error: {}", msg);
                 }
             }
             tokio::time::sleep(backoff).await;
@@ -84,14 +93,11 @@ impl RtrClient {
         self.serial_kv.as_ref().map(|f| f() as u32).unwrap_or(0)
     }
 
-    async fn session(&self) -> anyhow::Result<()> {
+    async fn session(&self, version: u8) -> anyhow::Result<()> {
         let mut stream = TcpStream::connect(self.addr.as_str()).await?;
         stream.set_nodelay(true)?;
-        debug!("rtr: connected to {}", self.addr);
+        debug!("rtr: connected to {} (v{})", self.addr, version);
 
-        // Version negotiation: try v2 (ASPA), fall back handled by
-        // server error -> we retry with lower version on next connect.
-        let version = 2u8;
         let mut session_id = 0u16;
         let mut serial = self.last_serial();
         let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
@@ -107,6 +113,11 @@ impl RtrClient {
         let mut next_poll = tokio::time::Instant::now() + refresh;
         let mut eod_deadline = tokio::time::Instant::now() + expire;
         let mut rxbuf = vec![0u8; 1 << 16];
+        // Data PDUs are applied in batches: taking the RoaSet write
+        // lock once per PDU would serialize ~1M lock acquisitions on
+        // a full-table sync. Order is preserved -- batches flush in
+        // stream order.
+        let mut pending: Vec<(u8, Vec<u8>)> = Vec::with_capacity(8192);
 
         loop {
             let pdu = tokio::select! {
@@ -128,7 +139,6 @@ impl RtrClient {
             if pdu.len() < 8 {
                 continue;
             }
-            let ver = pdu[0];
             let ptype = pdu[1];
             let sess = u16::from_be_bytes([pdu[2], pdu[3]]);
             if session_id == 0 {
@@ -149,9 +159,16 @@ impl RtrClient {
                     }
                 }
                 T_IPV4_PREFIX | T_IPV6_PREFIX | T_ASPA => {
-                    self.apply_pdu(&pdu, ver).await;
+                    pending.push((ptype, pdu));
+                    if pending.len() >= 8192 {
+                        self.apply_pdu_batch(&mut pending).await;
+                    }
                 }
                 T_END_OF_DATA => {
+                    // Apply everything received before recording the
+                    // new serial, so a crash between the two can't
+                    // skip PDUs.
+                    self.apply_pdu_batch(&mut pending).await;
                     if pdu.len() >= 12 {
                         serial = u32::from_be_bytes([pdu[8], pdu[9], pdu[10], pdu[11]]);
                     }
@@ -252,8 +269,18 @@ impl RtrClient {
         Ok(Some(std::mem::take(buf)))
     }
 
-    async fn apply_pdu(&self, pdu: &[u8], _ver: u8) {
-        let ptype = pdu[1];
+    /// Apply a batch of queued PDUs under a single write lock.
+    async fn apply_pdu_batch(&self, pending: &mut Vec<(u8, Vec<u8>)>) {
+        if pending.is_empty() {
+            return;
+        }
+        let mut set = self.roas.write().await;
+        for (ptype, pdu) in pending.drain(..) {
+            Self::apply_pdu_to(&mut set, ptype, &pdu);
+        }
+    }
+
+    fn apply_pdu_to(set: &mut RoaSet, ptype: u8, pdu: &[u8]) {
         let flags = pdu[8];
         let announce = (flags & 1) != 0;
         match ptype {
@@ -284,7 +311,6 @@ impl RtrClient {
                 let bits = if is_v4 { 32 } else { 128 };
                 let masked = pfx::mask(&start, plen, bits);
                 let prefix = Prefix { afi, len: plen, start: masked };
-                let mut set = self.roas.write().await;
                 if announce {
                     set.add_roa(Roa {
                         afi,
@@ -319,7 +345,6 @@ impl RtrClient {
                     ]));
                     o += 4;
                 }
-                let mut set = self.roas.write().await;
                 if announce {
                     set.add_aspa(customer, providers);
                 } else {

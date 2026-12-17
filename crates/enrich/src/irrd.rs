@@ -23,6 +23,7 @@ use tracing::debug;
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
     pub at: Instant,
+    pub ttl: Duration,
     pub value: Value,
 }
 
@@ -47,14 +48,18 @@ impl TtlCache {
         }
     }
 
-    pub async fn put(&self, key: &str, value: Value) {
+    pub async fn put(&self, key: &str, value: Value, ttl: Duration) {
         let mut g = self.inner.lock().await;
-        // opportunistic sweep every ~256 inserts
-        if g.len() > 4096 && g.len() % 256 == 0 {
-            let cutoff = Instant::now() - Duration::from_secs(3600);
-            g.retain(|_, e| e.at > cutoff);
+        // Opportunistic sweep: while the map is large, drop entries
+        // past their own TTL every 256 inserts so expired lookups
+        // don't accumulate forever.
+        if g.len() > 2048 && g.len() % 256 == 0 {
+            g.retain(|_, e| e.at.elapsed() < e.ttl);
         }
-        g.insert(key.to_string(), CacheEntry { at: Instant::now(), value });
+        g.insert(
+            key.to_string(),
+            CacheEntry { at: Instant::now(), ttl, value },
+        );
     }
 }
 
@@ -101,10 +106,16 @@ impl IrrdClient {
         }
         let url = format!("{}{}", self.base, path);
         let v = match self.client.get(&url).send().await {
-            Ok(r) => match r.json::<Value>().await {
-                Ok(v) => v,
+            Ok(r) => match r.error_for_status() {
+                Ok(r) => match r.json::<Value>().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        debug!("irrd {} json error: {}", path, e);
+                        return None;
+                    }
+                },
                 Err(e) => {
-                    debug!("irrd {} json error: {}", path, e);
+                    debug!("irrd {} http error: {}", path, e);
                     return None;
                 }
             },
@@ -113,7 +124,7 @@ impl IrrdClient {
                 return None;
             }
         };
-        self.cache.put(cache_key, v.clone()).await;
+        self.cache.put(cache_key, v.clone(), ttl).await;
         Some(v)
     }
 
@@ -122,7 +133,7 @@ impl IrrdClient {
         let key = format!("rov:{}:{}", prefix, asn);
         let v = self
             .get(
-                &format!("/api/rov?prefix={}&asn={}", prefix, asn),
+                &format!("/api/rov?prefix={}&asn={}", urlencoding(prefix), asn),
                 &key,
                 Duration::from_secs(300),
             )
@@ -137,7 +148,7 @@ impl IrrdClient {
     pub async fn route_covering(&self, prefix: &str) -> Option<Vec<RouteObj>> {
         let key = format!("route:{}", prefix);
         let v = self
-            .get(&format!("/api/route?prefix={}", prefix), &key, Duration::from_secs(600))
+            .get(&format!("/api/route?prefix={}", urlencoding(prefix)), &key, Duration::from_secs(600))
             .await?;
         let rows = v.get("routes").and_then(|r| r.as_array())?;
         Some(
@@ -159,7 +170,7 @@ impl IrrdClient {
     /// /api/bgp/prefix?prefix= -- observed paths per collector.
     pub async fn bgp_prefix(&self, prefix: &str) -> Option<Value> {
         let key = format!("bgpp:{}", prefix);
-        self.get(&format!("/api/bgp/prefix?prefix={}", prefix), &key, Duration::from_secs(600))
+        self.get(&format!("/api/bgp/prefix?prefix={}", urlencoding(prefix)), &key, Duration::from_secs(600))
             .await
     }
 
@@ -174,7 +185,7 @@ impl IrrdClient {
     pub async fn bgp_origins(&self, prefix: &str) -> Option<Value> {
         let key = format!("bgpo:{}", prefix);
         self.get(
-            &format!("/api/bgp/origins?prefix={}", prefix),
+            &format!("/api/bgp/origins?prefix={}", urlencoding(prefix)),
             &key,
             Duration::from_secs(600),
         )
@@ -192,7 +203,7 @@ impl IrrdClient {
     pub async fn trust(&self, src: &str, pk: &str, class: &str) -> Option<Value> {
         let key = format!("trust:{}:{}:{}", src, pk, class);
         self.get(
-            &format!("/api/trust?src={}&pk={}&class={}", src, pk, class),
+            &format!("/api/trust?src={}&pk={}&class={}", urlencoding(src), urlencoding(pk), urlencoding(class)),
             &key,
             Duration::from_secs(3600),
         )
@@ -212,11 +223,13 @@ impl IrrdClient {
             .send()
             .await
             .ok()?
+            .error_for_status()
+            .ok()?
             .text()
             .await
             .ok()?;
         self.cache
-            .put(&key, Value::String(text.clone()))
+            .put(&key, Value::String(text.clone()), Duration::from_secs(900))
             .await;
         Some(text)
     }
