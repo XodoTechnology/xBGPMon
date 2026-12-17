@@ -413,6 +413,10 @@ pub struct Config {
     /// requires a session or API key -- including GETs and the
     /// events WebSocket. Default false keeps reads open.
     pub require_auth: bool,
+    /// GitHub "owner/repo" slug used by /api/version to check for
+    /// newer releases (cached 1h upstream-side). Empty disables the
+    /// update check; the response still reports the running version.
+    pub update_repo: Option<String>,
     /// Default alert grouping when a watch has no group.
     pub default_group: String,
     /// How often (seconds) watched prefixes' IRR covering sets are
@@ -449,6 +453,7 @@ impl Default for Config {
             ui_dir: "ui".into(),
             bootstrap_admin_token: None,
             require_auth: false,
+            update_repo: Some("XodoTechnology/xBGPMon".into()),
             default_group: "default".into(),
             irr_refresh_secs: 900,
             irr_poll_secs: 60,

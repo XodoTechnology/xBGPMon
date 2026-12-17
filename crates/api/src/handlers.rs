@@ -48,6 +48,97 @@ pub async fn stats(State(s): State<AppState>) -> Json<EngineStats> {
     Json(s.engine.stats().await)
 }
 
+/// Running version + newest GitHub release for `update_repo`
+/// (cached 1h; failures degrade to version-only, never an error).
+pub async fn version_info(State(s): State<AppState>) -> Response {
+    let mut out = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "repo": s.cfg.update_repo,
+    });
+    if let Some(repo) = s.cfg.update_repo.as_deref().filter(|r| !r.is_empty()) {
+        if let Some(latest) = latest_release(repo).await {
+            out["latest_version"] = json!(latest.tag);
+            out["release_url"] = json!(latest.url);
+            out["update_available"] = json!(version_newer(&latest.tag, env!("CARGO_PKG_VERSION")));
+        }
+    }
+    Json(out).into_response()
+}
+
+#[derive(Clone)]
+struct LatestRelease {
+    tag: String,
+    url: String,
+}
+
+fn version_cache() -> &'static tokio::sync::Mutex<Option<(std::time::Instant, Option<LatestRelease>)>> {
+    static C: std::sync::OnceLock<
+        tokio::sync::Mutex<Option<(std::time::Instant, Option<LatestRelease>)>>,
+    > = std::sync::OnceLock::new();
+    C.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+async fn latest_release(repo: &str) -> Option<LatestRelease> {
+    // Hold the lock across the fetch so concurrent callers share one
+    // upstream request; the result (incl. failures) is cached for an
+    // hour so an outage can't hammer GitHub.
+    let mut g = version_cache().lock().await;
+    if let Some((at, v)) = g.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(3600) {
+            return v.clone();
+        }
+    }
+    let rel = fetch_latest_release(repo).await;
+    *g = Some((std::time::Instant::now(), rel.clone()));
+    rel
+}
+
+async fn fetch_latest_release(repo: &str) -> Option<LatestRelease> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("xbgpmon/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let v: Value = client
+        .get(format!("https://api.github.com/repos/{repo}/releases/latest"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    Some(LatestRelease {
+        tag: v.get("tag_name")?.as_str()?.to_string(),
+        url: v
+            .get("html_url")
+            .and_then(|u| u.as_str())
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+/// Numeric dotted-version compare; "v" prefixes and pre-release
+/// suffixes are ignored. True when `latest` > `current`.
+fn version_newer(latest: &str, current: &str) -> bool {
+    fn parts(v: &str) -> Vec<u64> {
+        v.trim_start_matches('v')
+            .split(|c| c == '-' || c == '+' || c == '.')
+            .filter_map(|p| p.parse().ok())
+            .collect()
+    }
+    let (a, b) = (parts(latest), parts(current));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
 pub async fn sources(State(s): State<AppState>) -> Json<Vec<SourceStatus>> {
     Json(s.engine.stats().await.sources)
 }

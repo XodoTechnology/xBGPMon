@@ -23,6 +23,7 @@ const ago = (s) => {
 const state = {
   user: null,
   auth: null,
+  version: null,
   stats: null,
   ws: null,
   route: "dash",
@@ -824,10 +825,28 @@ function onAlert(a) {
 }
 function onAlertUpdate() { refreshBadge(); if (state.route === "alerts") route(); }
 
+function renderFooter() {
+  const el = $("#foot");
+  if (!el) return;
+  const v = state.version;
+  const ver = v?.version ? `v${v.version}` : "";
+  const upd = v?.update_available && v.latest_version
+    ? `<a class="upd" href="${esc(v.release_url || "#")}" target="_blank" rel="noopener">update available: ${esc(v.latest_version)}</a>`
+    : "";
+  el.innerHTML = `
+    <img src="/logo.svg" alt="">
+    <span>xBGPMon ${esc(ver)}</span>
+    <span>by <a href="https://github.com/XodoTechnology" target="_blank" rel="noopener">Xodo Technology</a></span>
+    <span>open-source BGP monitor</span>
+    ${upd}`;
+}
+
 /* ---------------- boot ---------------- */
 async function boot() {
   applyTheme();
   renderUserBox();
+  try { state.version = await api("/version"); } catch {}
+  renderFooter();
   try { state.auth = await api("/auth/status"); } catch { state.auth = {}; }
   try { const d = await api("/auth/me"); state.user = d.user; } catch {}
   renderUserBox();

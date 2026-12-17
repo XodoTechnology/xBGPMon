@@ -3,6 +3,8 @@
 *.db-journal
 *.db-wal
 *.db-shm
+*.roas
+*.log
 xbgpmon.toml
 .env
 .DS_Store

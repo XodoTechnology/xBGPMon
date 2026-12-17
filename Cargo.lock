@@ -2458,6 +2458,7 @@ dependencies = [
  "anyhow",
  "axum",
  "futures",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

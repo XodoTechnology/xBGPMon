@@ -1,12 +1,22 @@
-# xBGPMon
+<p align="center">
+  <img src="ui/logo.svg" alt="xBGPMon" width="72">
+</p>
 
-A fast, self-hosted BGP monitoring service with a live, customizable
-dashboard. Inspired by
-[bgpalerter](https://github.com/nttgin/bgpalerter), rebuilt in Rust on
-top of the [irrd3.net](https://irrd3.net) ecosystem: real-time BGP
-updates, RTR-synced RPKI (ROA/ASPA), IRR route-object lookups, and
-observed-BGP data -- all behind a pluggable source layer and a
-single-binary HTTP+WebSocket API.
+<h1 align="center">xBGPMon</h1>
+
+<p align="center">
+  A fast, self-hosted BGP monitoring service with a live, customizable
+  dashboard -- by <a href="https://github.com/XodoTechnology">Xodo Technology</a>.
+</p>
+
+<p align="center">
+  Inspired by
+  <a href="https://github.com/nttgin/bgpalerter">bgpalerter</a>, rebuilt in Rust on
+  top of the <a href="https://irrd3.net">irrd3.net</a> ecosystem: real-time BGP
+  updates, RTR-synced RPKI (ROA/ASPA), IRR route-object lookups, and
+  observed-BGP data -- all behind a pluggable source layer and a
+  single-binary HTTP+WebSocket API.
+</p>
 
 ## Features
 
@@ -117,7 +127,10 @@ See `xbgpmon.toml.example`. Key knobs:
   keep forever; `POST /api/alerts/purge` for manual runs)
 - `bootstrap_admin_token` -- optional token gating first-run bootstrap
 - `require_auth` -- require login for all API routes incl. GETs/WS
-  (default false = reads open; `/health` + `/metrics` always public)
+  (default false = reads open; `/health` + `/metrics` + `/version`
+  always public)
+- `update_repo` -- GitHub `owner/repo` slug for the `/api/version`
+  update check (default `XodoTechnology/xBGPMon`, empty disables)
 
 ## Monitor semantics (vs bgpalerter)
 

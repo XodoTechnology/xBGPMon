@@ -29,6 +29,7 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         // health / stats
         .route("/health", get(handlers::health))
+        .route("/version", get(handlers::version_info))
         .route("/stats", get(handlers::stats))
         .route("/sources", get(handlers::sources))
         .route("/metrics", get(handlers::metrics))

@@ -62,6 +62,7 @@ fn is_public(method: &axum::http::Method, path: &str, require_auth: bool) -> boo
             | "/auth/me"
             | "/health"
             | "/metrics"
+            | "/version"
             | "/api/auth/login"
             | "/api/auth/logout"
             | "/api/auth/bootstrap"
@@ -69,6 +70,7 @@ fn is_public(method: &axum::http::Method, path: &str, require_auth: bool) -> boo
             | "/api/auth/me"
             | "/api/health"
             | "/api/metrics"
+            | "/api/version"
     ) {
         return true;
     }

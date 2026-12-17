@@ -107,7 +107,9 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   RETRY_BACKOFF [30,120,600,1800,7200,21600,86400]s, dead-letters after
   8. Queue depth -> `xbgpmon_webhook_queue_{pending,dead}` metrics.
 - **`/api/metrics`**: Prometheus text (public GET). `/api/rib/prefixes`
-  lists tracked RIB prefixes.
+  lists tracked RIB prefixes. `/api/version` reports running version +
+  latest GitHub release for `update_repo` (1h cache, failures degrade
+  to version-only); `/health` also carries `version`.
 - **Peer-count semantics**: RIB peers are (source,collector,peer)
   identities; irrd3_feed contributes one pseudo-peer per RIS collector
   (~3-20), RIS Live hundreds of real peers. Set
