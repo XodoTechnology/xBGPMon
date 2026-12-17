@@ -115,12 +115,14 @@ pub struct MonitorState {
     /// Shared params snapshot: readers clone an Arc (one refcount
     /// bump) instead of deep-copying the struct per event.
     pub params: RwLock<Arc<MonitorParams>>,
-    /// dedup_key -> Instant of last alert raise (for one-shot alerts)
-    pub fired_once: DashMap<String, ()>,
-    /// dedup_key -> Instant of last alert broadcast (fade-off)
+    /// dedup_key -> unix ts of first fire (for one-shot alerts)
+    pub fired_once: DashMap<String, i64>,
+    /// alert dedup_key -> Instant of last alert broadcast (fade-off)
     pub last_fired: DashMap<String, std::time::Instant>,
-    /// (watch_id, prefix, origin) -> learned penultimate AS set
-    pub path_baseline: DashMap<(i64, Prefix, u32), HashSet<u32>>,
+    /// (watch_id, prefix, origin) -> (learned penultimate AS set,
+    /// unix ts of last touch). The ts lets the periodic prune drop
+    /// entries for prefixes that went quiet.
+    pub path_baseline: DashMap<(i64, Prefix, u32), (HashSet<u32>, i64)>,
     /// regexes compiled per watch for path_match
     pub path_regex: DashMap<i64, Option<Regex>>,
     /// (asn, prefix) pairs awaiting an IRR route-object check.
@@ -300,7 +302,10 @@ pub async fn on_event(ctx: &MonCtx<'_>, ev: &BgpEvent, matching: &[i64]) -> Vec<
                     // the seen_key in fired_once style -- we use a
                     // dedicated set stored in state.fired_once with np:
                     if !ctx.state.fired_once.contains_key(&seen_key) {
-                        ctx.state.fired_once.insert(seen_key.clone(), ());
+                        ctx.state.fired_once.insert(
+                            seen_key.clone(),
+                            chrono::Utc::now().timestamp(),
+                        );
                         out.push(alert(
                             "newprefix",
                             Severity::Low,
@@ -460,10 +465,11 @@ pub async fn on_event(ctx: &MonCtx<'_>, ev: &BgpEvent, matching: &[i64]) -> Vec<
                         .path_baseline
                         .entry(key)
                         .or_default();
-                    if baseline.is_empty() {
+                    baseline.1 = chrono::Utc::now().timestamp();
+                    if baseline.0.is_empty() {
                         // warmup: learn silently
-                        baseline.insert(penult);
-                    } else if !baseline.contains(&penult) {
+                        baseline.0.insert(penult);
+                    } else if !baseline.0.contains(&penult) {
                         // count peers seeing this new neighbor
                         let peers = ctx
                             .rib
@@ -497,7 +503,7 @@ pub async fn on_event(ctx: &MonCtx<'_>, ev: &BgpEvent, matching: &[i64]) -> Vec<
                                     "new_neighbor": penult,
                                     "path": ev.path.to_space_string(),
                                     "peers": peers,
-                                    "known_neighbors": baseline.iter().collect::<Vec<_>>(),
+                                    "known_neighbors": baseline.0.iter().collect::<Vec<_>>(),
                                 }),
                                 dedup,
                             ));
@@ -861,6 +867,24 @@ pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> 
         let _ = prefix_text;
     }
     out
+}
+
+/// Drop per-condition monitor state older than `horizon_secs`.
+/// These maps key on (watch, prefix, origin, dedup) tuples that are
+/// unbounded over long uptimes -- a broad watch with newprefix or
+/// path_neighbors enabled would otherwise grow them forever. Every
+/// entry is safe to forget: the worst case is one silent re-warm or
+/// a dedup-bumped re-fire, never a wrong alert.
+pub fn prune_state(state: &MonitorState, horizon_secs: i64) {
+    let now = chrono::Utc::now().timestamp();
+    state.fired_once.retain(|_, ts| now - *ts < horizon_secs);
+    state.irr_checked.retain(|_, ts| now - *ts < horizon_secs);
+    state
+        .path_baseline
+        .retain(|_, (_, ts)| now - *ts < horizon_secs);
+    let horizon = std::time::Duration::from_secs(horizon_secs.max(0) as u64);
+    state.last_fired.retain(|_, t| t.elapsed() < horizon);
+    state.renotify_at.retain(|_, t| t.elapsed() < horizon);
 }
 
 /// ROA-diff monitor: for each watch, diff covering ROAs vs last seen;

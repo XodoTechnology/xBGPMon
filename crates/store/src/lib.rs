@@ -1228,7 +1228,6 @@ fn base64_url(data: &[u8]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-    use xbgpmon_core::*;
 
     fn alert(dedup: &str) -> Alert {
         Alert {

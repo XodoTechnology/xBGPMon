@@ -34,9 +34,10 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
 - `crates/enrich` -- `IrrdClient` (HTTP API+cache), `RtrClient`
   (RFC 8210 vs irrd3.net:3323), `RoaSet` (ROV trie + ASPA).
 - `crates/engine` -- watch trie, RIB (per source/collector/prefix peer
-  paths), monitors, alert pipeline (dedup/fadeoff/confirm/resolve),
-  1s ticker driving sweeps (visibility 60s, resolve 120s, roa-diff 900s,
-  notify 300s).
+  paths, interned Arc<str> slot keys), monitors, alert pipeline
+  (dedup/fadeoff/confirm/resolve), 1s ticker driving sweeps
+  (visibility, resolve 120s, roa-diff 900s, notify 300s, irr 60s
+  gate, webhook drain 30s, hourly purges incl. monitor-state prune).
 - `crates/api` -- axum REST + `/api/ws/events` + auth middleware +
   ServeDir UI. NOTE: axum `nest("/api")` strips prefix before
   middleware -- public paths are "/auth/login" etc. Useful debug
@@ -55,24 +56,32 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   from the engine prefix feed. "all" = full table (needed for asn
   monitor of arbitrary ASNs). `sub_prefixes` is cleared per session so
   reconnects re-subscribe.
-- **irrd3_feed emits an announce per observed row per poll** (not just
-  diffs) -- steady-state routes must re-evaluate event-driven monitors.
-  Withdrawals still diff against `seen`.
+- **irrd3_feed diffs per (prefix, collector)**: `seen` is
+  prefix -> collector -> (origin,path); only actual changes emit
+  announces, collectors absent from a poll get withdrawals, and
+  unpolled prefixes are retained out. Steady-state routes are
+  re-evaluated by the engine's periodic sweeps instead.
 - **RTR serial + ROA persistence**: ROA set snapshots to
   `{database}.roas` every `roa_snapshot_secs` (default 600, 0=off;
   skipped for `:memory:`) via `RoaSet::export_snapshot`/`import_snapshot`
-  (binary codec, ~25B/ROA, versioned magic "XBROA1"). On boot the
-  snapshot loads into the SharedRoaSet (try_write at construction) and
-  seeds kv `rtr:last_serial`; `RtrClient::with_serial_persistence`
-  closures read/write that kv so the session resumes with a Serial
-  Query -- verified: 1,047,802 ROAs resume to EOD in ~0.4s vs ~21s
-  full sync. BOTH halves are required: serial alone = deltas against
-  empty cache; snapshot alone = stale serial. Snapshot races are safe
-  (ROA ops idempotent; serial only bumps at EOD).
+  (binary codec, ~25B/ROA, versioned magic "XBROA1" + checksum).
+  On boot the snapshot loads into the SharedRoaSet; the RTR client's
+  resume serial is read FROM THE SET (`try_read` at session start --
+  only the client writes it, never between sessions), so a missing or
+  corrupt snapshot yields serial 0 and a full resync. kv
+  `rtr:last_serial` is still written per EOD but nothing reads it.
+  Verified: 1,047,802 ROAs resume to EOD in ~0.4s vs ~21s full sync;
+  a rejected old-format snapshot correctly forced full resync.
+  Snapshot races are safe (ROA ops idempotent; serial only bumps at EOD).
 - **parse_addr** accepts "host:port" (DNS resolved by TcpStream::connect).
 - **Auth**: GETs open; mutations need session cookie or Bearer
-  (session token or API key). `/api/auth/bootstrap` only while users
-  table empty; `bootstrap_admin_token` config optionally gates it.
+  (session token or API key). API keys are stored as `sha256:<hex>`
+  + last-4 hint (plaintext shown once at creation); `migrate_api_keys`
+  rewrites legacy plaintext rows on open. `/api/auth/bootstrap` only
+  while users table empty; `bootstrap_admin_token` config optionally
+  gates it. `/api/layouts?user=N` is an admin-only override (anon or
+  non-admin gets 401/403); without it layouts resolve to the caller's
+  uid (0 = anonymous bucket).
 - **Notifiers**: `notifiers` table + `/api/notifiers` CRUD; engine
   `notify::NotifierHub` dispatches alert.open/renotify/resolved on a
   spawned task (never blocks alert path). Formats json|slack|discord|
@@ -127,7 +136,10 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   configured RTR publishing them (snapshot codec already round-trips
   them).
 - **newprefix/asn-monitor one-shot state is in-memory** -- re-fires
-  after restart (by design for v1).
+  after restart (by design for v1). All per-condition maps
+  (fired_once, last_fired, irr_checked, path_baseline, renotify_at)
+  are pruned hourly at 30d via `monitors::prune_state`; worst case is
+  a silent re-warm or dedup-bumped re-fire.
 - RIS Live practical sub cap ~10k prefixes (engine truncates feed).
 - **MRT AS_PATH wire format (verified vs real RIS bview 2026-12)**:
   TABLE_DUMP_V2 stores AS_SEQUENCE(2)/AS_SET(1) with 4-octet ASNs;

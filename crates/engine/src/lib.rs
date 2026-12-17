@@ -870,6 +870,17 @@ impl Inner {
                         if let Err(e) = inner.store.purge_webhook_queue(7, 30) {
                             warn!("webhook queue purge failed: {e}");
                         }
+                        // per-condition monitor state + watch-keyed
+                        // sweep maps: bounded by watch count / alert
+                        // volume otherwise, but the condition maps
+                        // grow with distinct prefixes seen
+                        monitors::prune_state(&inner.state, 30 * 24 * 3600);
+                        inner
+                            .vis_bad
+                            .retain(|id, _| inner.watches.contains_key(id));
+                        inner
+                            .last_roa_sig
+                            .retain(|id, _| inner.watches.contains_key(id));
                     }
                     let snap_secs = inner.cfg.roa_snapshot_secs;
                     if snap_secs > 0 && last_roa_snap.elapsed() >= Duration::from_secs(snap_secs) {
