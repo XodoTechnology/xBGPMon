@@ -265,6 +265,16 @@ function watchForm(w, done) {
     </div>
     <label><input type="checkbox" id="f-enabled" ${w.enabled ? "checked" : ""} style="width:auto"> enabled</label>
     <label>Monitors</label>
+    <div class="form-row" style="grid-template-columns:1fr">
+      <div><label>Preset</label><select id="f-preset">
+        <option value="recommended">Recommended -- hijack + visibility + rpki</option>
+        <option value="security">Security -- recommended + moas + aspa + irr</option>
+        <option value="full">Everything -- all checks incl. newprefix + path_neighbors</option>
+        <option value="rpki">RPKI only</option>
+        <option value="visibility">Visibility & path -- visibility + newprefix + path_neighbors</option>
+        <option value="custom">Custom</option>
+      </select></div>
+    </div>
     <div class="checks">
       ${["hijack", "visibility", "newprefix", "rpki", "path_neighbors", "moas", "irr", "aspa"].map((k) => `
         <label><input type="checkbox" class="f-mon" data-k="${k}" ${m[k] ? "checked" : ""}> ${k}</label>`).join("")}
@@ -288,6 +298,33 @@ function watchForm(w, done) {
     else await api(`/watches/${w.id}`, { method: "PUT", body });
     toast("watch saved"); done();
   });
+
+  // preset -> checkbox map; "custom" never auto-applies. Wired after
+  // openModal since it renders synchronously and has no post-render
+  // hook of its own.
+  const PRESETS = {
+    recommended: { hijack: 1, visibility: 1, rpki: 1 },
+    security: { hijack: 1, visibility: 1, rpki: 1, moas: 1, aspa: 1, irr: 1 },
+    full: { hijack: 1, visibility: 1, newprefix: 1, rpki: 1, path_neighbors: 1, moas: 1, irr: 1, aspa: 1 },
+    rpki: { rpki: 1 },
+    visibility: { visibility: 1, newprefix: 1, path_neighbors: 1 },
+  };
+  const presetSel = $("#f-preset");
+  if (isNew) {
+    presetSel.value = "recommended";
+    presetSel.onchange();
+  } else {
+    const flags = Object.keys(m).filter((k) => m[k]);
+    const match = Object.keys(PRESETS).find((k) =>
+      Object.keys(PRESETS[k]).length === flags.length &&
+      Object.entries(PRESETS[k]).every(([a, v]) => !!m[a] === !!v));
+    presetSel.value = match || "custom";
+  }
+  presetSel.onchange = () => {
+    const p = PRESETS[presetSel.value];
+    if (!p) return;
+    $$(".f-mon").forEach((c) => (c.checked = !!p[c.dataset.k]));
+  };
 }
 
 function watchImport(done) {
@@ -380,11 +417,37 @@ function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTi
 /* ---------- monitors ---------- */
 pages.monitors = async (main) => {
   main.innerHTML = `
-    <div class="toolbar"><button id="m-add">+ Add monitor</button></div>
+    <div class="toolbar">
+      <button id="m-add">+ Add monitor</button>
+      <button id="m-preset" class="ghost">Load recommended set</button>
+      <span class="sub">monitor instances tune the global thresholds; watch presets pick which checks run per prefix</span>
+    </div>
     <div class="card"><table id="m-table">
       <tr><th>Name</th><th>Kind</th><th>Channel</th><th>Enabled</th><th>Params</th><th></th></tr>
     </table></div>`;
   $("#m-add").onclick = () => monitorForm(null, () => route());
+  $("#m-preset").onclick = async () => {
+    const PRESET = [
+      ["hijack", { threshold_min_peers: 3 }],
+      ["visibility", { threshold_min_peers: 10, resolve_min_peers: 15, confirm_seconds: 120 }],
+      ["rpki", { check_uncovered: false }],
+      ["moas", { threshold_min_peers: 2 }],
+    ];
+    try {
+      const d = await api("/monitors");
+      const have = new Set((d.monitors || []).map((m) => m.kind));
+      const made = [];
+      for (const [kind, params] of PRESET) {
+        if (have.has(kind)) continue;
+        await api("/monitors", { method: "POST", body: {
+          name: `${kind}-default`, kind, channel: "default",
+          enabled: true, params } });
+        made.push(kind);
+      }
+      toast(made.length ? `created: ${made.join(", ")}` : "recommended set already present");
+      route();
+    } catch (e) { toast(e.message, true); }
+  };
   const d = await api("/monitors").catch(() => ({ monitors: [] }));
   $("#m-table").innerHTML += (d.monitors || []).map((m) => `<tr>
     <td>${esc(m.name)}</td><td><span class="chip kind">${esc(m.kind)}</span></td>
@@ -406,8 +469,11 @@ function monitorForm(m, done) {
     <div class="form-row">
       <div><label>Name</label><input id="f-name" value="${esc(m.name)}"></div>
       <div><label>Kind</label>
-        <select id="f-kind">${["hijack","visibility","newprefix","rpki","path_neighbors","asn","roa"].map((k) =>
-          `<option ${m.kind === k ? "selected" : ""}>${k}</option>`).join("")}</select></div>
+        <select id="f-kind">${(() => {
+          const kinds = ["hijack","visibility","rpki","path_neighbors","asn","moas"];
+          if (m.kind && !kinds.includes(m.kind)) kinds.push(m.kind);
+          return kinds.map((k) => `<option ${m.kind === k ? "selected" : ""}>${k}</option>`).join("");
+        })()}</select></div>
     </div>
     <div class="form-row">
       <div><label>Channel</label><input id="f-channel" value="${esc(m.channel || "default")}"></div>
@@ -417,7 +483,8 @@ function monitorForm(m, done) {
     <textarea id="f-params" rows="5" class="mono">${esc(JSON.stringify(m.params || {}, null, 2))}</textarea>
     <div class="sub">hijack: threshold_min_peers; visibility: threshold_min_peers,
       resolve_min_peers, confirm_seconds, interval_seconds; rpki: check_uncovered;
-      asn: asns[] or asn; path_neighbors: threshold_min_peers</div>
+      asn: asns[] or asn; path_neighbors: threshold_min_peers;
+      moas: threshold_min_peers. "Load recommended set" seeds sane defaults.</div>
   `, async () => {
     let params;
     try { params = JSON.parse($("#f-params").value || "{}"); }
