@@ -40,6 +40,13 @@ async function api(path, opts = {}) {
   if (res.status === 204) return null;
   const ct = res.headers.get("content-type") || "";
   const data = ct.includes("json") ? await res.json() : await res.text();
+  if (res.status === 401 && !path.startsWith("/auth/")) {
+    // session died mid-use: drop to the login wall like a fresh
+    // anonymous visit instead of leaving every page erroring out
+    state.user = null;
+    if (state.auth?.require_auth) renderAuth("login");
+    throw new Error("session expired, please log in again");
+  }
   if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
   return data;
 }
@@ -88,13 +95,15 @@ function openModal(title, bodyHtml, onSubmit) {
     <div class="modal-backdrop"><div class="modal">
       <h2>${esc(title)}</h2>${bodyHtml}
       <div class="actions">
-        <button class="ghost" id="m-cancel">Cancel</button>
-        <button id="m-ok">Save</button>
+        ${onSubmit
+          ? `<button class="ghost" id="m-cancel">Cancel</button><button id="m-ok">Save</button>`
+          : `<button class="ghost" id="m-ok">Close</button>`}
       </div>
     </div></div>`;
-  $("#m-cancel").onclick = () => (root.innerHTML = "");
+  const cancel = $("#m-cancel");
+  if (cancel) cancel.onclick = () => (root.innerHTML = "");
   $("#m-ok").onclick = async () => {
-    try { await onSubmit(); root.innerHTML = ""; }
+    try { if (onSubmit) await onSubmit(); root.innerHTML = ""; }
     catch (e) { toast(e.message, true); }
   };
 }
@@ -159,13 +168,16 @@ function fmtUptime(s) {
 async function renderSources() {
   const el = $("#sources");
   if (!el) return;
-  const srcs = await api("/sources").catch(() => []);
-  el.innerHTML = srcs.length ? `<table><tr><th>Source</th><th>Kind</th><th>State</th><th>Updates</th></tr>` +
+  // stats arrive over the WS every second and already embed the
+  // per-source rows -- no need for a separate /sources fetch.
+  const srcs = state.stats?.sources || (await api("/sources").catch(() => []));
+  el.innerHTML = srcs.length ? `<table><tr><th>Source</th><th>Kind</th><th>State</th><th>Updates</th><th>Last data</th></tr>` +
     srcs.map((s) => `<tr>
       <td class="mono">${esc(s.name)}</td><td>${esc(s.kind)}</td>
       <td>${s.connected ? '<span class="chip low" style="background:#123524;color:#86efac">connected</span>'
         : `<span class="chip medium">${esc(s.detail || "down")}</span>`}</td>
-      <td class="mono">${s.updates}</td></tr>`).join("") + `</table>`
+      <td class="mono">${s.updates}</td>
+      <td class="sub">${s.last_update_at ? esc(fmtTime(s.last_update_at)) : "-"}</td></tr>`).join("") + `</table>`
     : `<div class="sub">no sources configured</div>`;
 }
 
@@ -358,7 +370,7 @@ pages.alerts = async (main) => {
         <option value="open" selected>open</option><option value="acked">acked</option>
         <option value="silenced">silenced</option><option value="resolved">resolved</option></select>
       <select id="a-kind"><option value="">all kinds</option>
-        ${["hijack","visibility","newprefix","rpki","roa","path","moas","irr","aspa","misconfiguration"].map((k) => `<option>${k}</option>`).join("")}</select>
+        ${["hijack","visibility","newprefix","rpki","roa","path","moas","irr","aspa","misconfiguration","setmem"].map((k) => `<option>${k}</option>`).join("")}</select>
       <input type="search" id="a-prefix" placeholder="prefix filter">
       <span class="spacer"></span>
       <button class="ghost" id="a-refresh">refresh</button>
@@ -470,7 +482,7 @@ function monitorForm(m, done) {
       <div><label>Name</label><input id="f-name" value="${esc(m.name)}"></div>
       <div><label>Kind</label>
         <select id="f-kind">${(() => {
-          const kinds = ["hijack","visibility","rpki","path_neighbors","asn","moas"];
+          const kinds = ["hijack","visibility","rpki","path_neighbors","asn","moas","setmem"];
           if (m.kind && !kinds.includes(m.kind)) kinds.push(m.kind);
           return kinds.map((k) => `<option ${m.kind === k ? "selected" : ""}>${k}</option>`).join("");
         })()}</select></div>
@@ -484,7 +496,9 @@ function monitorForm(m, done) {
     <div class="sub">hijack: threshold_min_peers; visibility: threshold_min_peers,
       resolve_min_peers, confirm_seconds, interval_seconds; rpki: check_uncovered;
       asn: asns[] or asn; path_neighbors: threshold_min_peers;
-      moas: threshold_min_peers. "Load recommended set" seeds sane defaults.</div>
+      moas: threshold_min_peers; setmem: targets[] (ASNs like "13335" or set
+      names like "AS-CLOUDFLARE"), interval_seconds (default 900).
+      "Load recommended set" seeds sane defaults.</div>
   `, async () => {
     let params;
     try { params = JSON.parse($("#f-params").value || "{}"); }
@@ -525,9 +539,10 @@ pages.lookup = async (main) => {
       api(`/irrd/route?prefix=${enc}`).catch(() => null),
       asn ? api(`/irrd/rov?prefix=${enc}&asn=${encodeURIComponent(asn)}`).catch((e) => ({ error: e.message })) : null,
     ]);
+    const asnLink = (a) => `<a href="#" class="asnlink" data-asn="${esc(a)}" style="color:var(--accent);text-decoration:none">AS${esc(a)}</a>`;
     const pathsRows = (bgp?.paths || []).map((pp) => `<tr>
       <td class="mono sub">${esc(pp.peer)}</td>
-      <td class="mono">${esc((pp.path || []).join(" ")) || "-"}</td>
+      <td class="mono">${(pp.path || []).map(asnLink).join(" &rsaquo; ") || "-"}</td>
       <td class="mono">${esc(asnChip(pp.origin))}</td>
       <td>${pp.aspa && pp.aspa !== "none" ? esc(pp.aspa) : '<span class="sub">-</span>'}</td></tr>`).join("");
     const aspa = bgp?.aspa || {};
@@ -572,25 +587,73 @@ pages.lookup = async (main) => {
           </div>
         </div>
       </div>`;
+    bindAsnLinks();
   };
   $("#l-go").onclick = go;
   $("#l-pfx").onkeydown = (e) => e.key === "Enter" && go();
+  // AS hops in observed paths open the explorer modal
+  const bindAsnLinks = () => {
+    $("#l-out")?.querySelectorAll(".asnlink").forEach((a) => {
+      a.onclick = (e) => { e.preventDefault(); asnExplorer(a.dataset.asn); };
+    });
+  };
   $("#l-asn-go").onclick = async () => {
     const a = $("#l-asn").value.trim();
     if (!a) return;
-    const d = await api(`/irrd/bgp/asn?asn=${encodeURIComponent(a)}`).catch(() => null);
-    openModal(`AS${a} observed BGP`, `<pre class="mono" style="font-size:11px;white-space:pre-wrap">${
-      esc(JSON.stringify(d, null, 2).slice(0, 6000))}</pre>`, async () => {});
+    asnExplorer(a.replace(/^AS/i, ""));
+  };
+
+  /// Drill into one ASN: observed-BGP summary + IRR set membership.
+  async function asnExplorer(asn) {
+    const num = String(asn).replace(/^AS/i, "");
+    if (!num) return;
+    openModal(`AS${num}`, `<div class="sub">loading...</div>`);
+    const [bgp, mo] = await Promise.all([
+      api(`/irrd/bgp/asn?asn=${encodeURIComponent(num)}`).catch(() => null),
+      api(`/irrd/member-of/${encodeURIComponent("AS" + num)}`).catch(() => null),
+    ]);
+    // flatten member-of: {sets:{SRC:{class:[{pk}]}}} -> "SRC class pk"
+    const setRows = [];
+    let setTotal = 0;
+    if (mo?.sets) {
+      for (const [src, classes] of Object.entries(mo.sets)) {
+        for (const [cls, items] of Object.entries(classes)) {
+          for (const it of items || []) {
+            setTotal++;
+            if (setRows.length < 40) setRows.push(`${src} ${cls} ${it.pk || it}`);
+          }
+        }
+      }
+    }
+    const bgpHtml = bgp
+      ? `<div class="kv">
+          <dt>origins seen</dt><dd>${(bgp.origins || []).map(asnChip).join(", ") || "-"}</dd>
+          <dt>peers</dt><dd>${bgp.peers ?? "-"} &middot; ${bgp.routes_seen ?? "-"} routes</dd>
+          <dt>prefixes</dt><dd>${bgp.prefixes_total ?? (bgp.prefixes || []).length ?? "-"}</dd></div>
+        ${(bgp.prefixes || []).length ? `<div class="mono sub" style="max-height:180px;overflow:auto">${bgp.prefixes.slice(0, 60).map((p) => `<div>${esc(typeof p === "string" ? p : p.prefix || JSON.stringify(p))}</div>`).join("")}</div>` : ""}`
+      : `<div class="sub">no observed-BGP data</div>`;
+    const moHtml = mo
+      ? `<div class="kv"><dt>IRR sets</dt><dd>${setTotal} set(s) contain AS${num}</dd></div>
+        ${setRows.length ? `<div class="mono sub" style="max-height:200px;overflow:auto">${setRows.map((r) => `<div>${esc(r)}</div>`).join("")}${setTotal > setRows.length ? `<div>... ${setTotal - setRows.length} more</div>` : ""}</div>` : ""}`
+      : `<div class="sub">member-of lookup unavailable</div>`;
+    const body = $("#modal-root .modal");
+    if (body) {
+      const loading = body.querySelector(".sub");
+      const html = `<h3 style="margin-top:4px">Observed BGP</h3>${bgpHtml}<h3>IRR set membership</h3>${moHtml}`;
+      if (loading) loading.outerHTML = html; else body.insertAdjacentHTML("beforeend", html);
+    }
   };
 };
 
 /* ---------- settings ---------- */
 pages.settings = async (main) => {
-  const [stats, keys, layouts, notifiers] = await Promise.all([
+  const isAdmin = state.user?.role === "admin";
+  const [stats, keys, layouts, notifiers, users] = await Promise.all([
     api("/stats").catch(() => null),
     state.user ? api("/keys").catch(() => ({ keys: [] })) : Promise.resolve({ keys: [] }),
     api("/layouts").catch(() => ({ layouts: [] })),
     api("/notifiers").catch(() => []),
+    isAdmin ? api("/users").catch(() => ({ users: [] })) : Promise.resolve({ users: [] }),
   ]);
   main.innerHTML = `
     <div class="grid cols-2">
@@ -603,6 +666,7 @@ pages.settings = async (main) => {
           <dt>sources</dt><dd>${(stats?.sources || []).map((s) => `${esc(s.name)}:${s.connected ? "up" : "down"}`).join(", ") || "-"}</dd>
         </dl></div>
       <div class="card"><h3>Account</h3><div id="acct"></div></div>
+      ${isAdmin ? `<div class="card"><h3>Users</h3><div id="users"></div></div>` : ""}
       <div class="card"><h3>Theme</h3>
         <label>Preset</label>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -625,10 +689,25 @@ pages.settings = async (main) => {
   if (state.user) {
     acct.innerHTML = `
       <dl class="kv"><dt>user</dt><dd>${esc(state.user.username)} (${esc(state.user.role)})</dd></dl>
-      <div style="margin-top:10px"><button class="ghost small" id="logout">Log out</button></div>`;
+      <div style="margin-top:10px"><button class="ghost small" id="logout">Log out</button></div>
+      <div style="margin-top:14px;border-top:1px solid var(--border,#333);padding-top:10px">
+        <label>Change password</label>
+        <div class="form-row">
+          <div><label>Current</label><input id="pw-cur" type="password" autocomplete="current-password"></div>
+          <div><label>New (min 8)</label><input id="pw-new" type="password" autocomplete="new-password"></div>
+        </div>
+        <div style="margin-top:8px"><button class="ghost small" id="pw-save">Update password</button></div>
+      </div>`;
     $("#logout").onclick = async () => {
       await api("/auth/logout", { method: "POST", body: "{}" }).catch(() => {});
       state.user = null; renderUserBox(); route();
+    };
+    $("#pw-save").onclick = async () => {
+      try {
+        await api("/auth/password", { method: "POST", body: {
+          current_password: $("#pw-cur").value, new_password: $("#pw-new").value } });
+        toast("password updated"); $("#pw-cur").value = ""; $("#pw-new").value = "";
+      } catch (e) { toast(e.message, true); }
     };
   } else {
     acct.innerHTML = `
@@ -649,6 +728,56 @@ pages.settings = async (main) => {
         state.user = d.user; renderUserBox(); toast("logged in"); route();
       } catch (e) { toast(e.message, true); }
     };
+  }
+
+  // users (admin only)
+  if (isAdmin) {
+    const uEl = $("#users");
+    uEl.innerHTML = (users.users || []).map((u) => `
+      <div class="feed-item" style="display:flex;justify-content:space-between;align-items:center">
+        <span><b>${esc(u.username)}</b> <span class="chip kind">${esc(u.role)}</span>
+          <span class="sub">${u.last_login ? "last login " + esc(fmtTime(u.last_login)) : "never logged in"}</span></span>
+        <span>
+          ${u.id !== state.user.id ? `<button class="ghost small" data-urole="${u.id}" data-role="${u.role === "admin" ? "user" : "admin"}">${u.role === "admin" ? "make read-only" : "make admin"}</button>` : ""}
+          <button class="ghost small" data-upw="${u.id}">reset pw</button>
+          ${u.id !== state.user.id ? `<button class="danger small" data-udel="${u.id}">del</button>` : ""}
+        </span></div>`).join("") || `<div class="sub">none</div>`;
+    uEl.innerHTML += `
+      <div style="margin-top:10px;border-top:1px solid var(--border,#333);padding-top:10px">
+        <div class="form-row">
+          <div><label>Username</label><input id="nu-name"></div>
+          <div><label>Password</label><input id="nu-pass" type="password"></div>
+          <div><label>Role</label><select id="nu-role"><option value="user">user (read-only)</option><option value="admin">admin</option></select></div>
+        </div>
+        <div style="margin-top:8px"><button class="ghost small" id="nu-add">+ Add user</button></div>
+      </div>`;
+    $("#nu-add").onclick = async () => {
+      try {
+        await api("/users", { method: "POST", body: {
+          username: $("#nu-name").value.trim(), password: $("#nu-pass").value,
+          role: $("#nu-role").value } });
+        toast("user created"); route();
+      } catch (e) { toast(e.message, true); }
+    };
+    $$("#users [data-udel]").forEach((b) => (b.onclick = async () => {
+      if (!confirm("Delete this user? Their sessions and API keys are removed.")) return;
+      await api(`/users/${b.dataset.udel}`, { method: "DELETE" }).catch((e) => toast(e.message, true));
+      route();
+    }));
+    $$("#users [data-urole]").forEach((b) => (b.onclick = async () => {
+      try {
+        await api(`/users/${b.dataset.urole}`, { method: "PUT", body: { role: b.dataset.role } });
+        toast("role updated"); route();
+      } catch (e) { toast(e.message, true); }
+    }));
+    $$("#users [data-upw]").forEach((b) => (b.onclick = async () => {
+      const pw = prompt("New password (min 8 chars):");
+      if (!pw) return;
+      try {
+        await api(`/users/${b.dataset.upw}`, { method: "PUT", body: { password: pw } });
+        toast("password reset");
+      } catch (e) { toast(e.message, true); }
+    }));
   }
 
   // theme presets
@@ -685,7 +814,7 @@ pages.settings = async (main) => {
   const list = Array.isArray(notifiers) ? notifiers : (notifiers.notifiers || []);
   nEl.innerHTML = list.map((n) => `
     <div class="feed-item" style="display:flex;justify-content:space-between;align-items:center">
-      <span><b>${esc(n.name)}</b> <span class="sub">${esc(n.format)} &ge; ${esc(n.min_severity)}${n.groups?.length ? " [" + esc(n.groups.join(",")) + "]" : ""}${n.secret ? " +sig" : ""}</span><br>
+      <span><b>${esc(n.name)}</b> <span class="sub">${esc(n.format)} &ge; ${esc(n.min_severity)}${n.groups?.length ? " [" + esc(n.groups.join(",")) + "]" : ""}${n.secret ? " +sig" : ""}${n.config?.template ? " +tpl" : ""}</span><br>
       <span class="mono sub">${esc(n.url)}</span></span>
       <span>
         <button class="ghost small" data-n tog="${n.id}" data-en="${n.enabled ? 0 : 1}">${n.enabled ? "disable" : "enable"}</button>
@@ -709,6 +838,9 @@ pages.settings = async (main) => {
         </div>
         <div class="form-row" id="nn-chatrow" style="display:none">
           <div><label>Chat ID</label><input id="nn-chat" placeholder="123456789 or @channel or -100..."></div>
+        </div>
+        <div class="form-row">
+          <div><label>Template (optional)</label><input id="nn-tpl" placeholder="{severity} {kind} {prefix}: {summary}"></div>
         </div>
         <div class="sub" id="nn-hint" style="margin:4px 0 8px"></div>
         <div style="margin-top:8px"><button class="ghost small" id="nn-add">+ Add notifier</button></div>
@@ -734,12 +866,16 @@ pages.settings = async (main) => {
       try {
         const fmt = $("#nn-fmt").value;
         const chat = $("#nn-chat").value.trim();
+        const tpl = $("#nn-tpl").value.trim();
+        const config = {};
+        if (fmt === "telegram") config.chat_id = chat;
+        if (tpl) config.template = tpl;
         await api("/notifiers", { method: "POST", body: {
           name: $("#nn-name").value.trim(), url: $("#nn-url").value.trim(),
           format: fmt, min_severity: $("#nn-sev").value,
           secret: $("#nn-secret").value || null, enabled: true,
           groups: $("#nn-groups").value.split(",").map((s) => s.trim()).filter(Boolean),
-          config: fmt === "telegram" ? { chat_id: chat } : {} } });
+          config } });
         toast("notifier added"); route();
       } catch (e) { toast(e.message, true); }
     };
@@ -896,7 +1032,8 @@ function renderFooter() {
   const el = $("#foot");
   if (!el) return;
   const v = state.version;
-  const ver = v?.version ? `v${v.version}` : "";
+  const sha = v?.git_sha && v.git_sha !== "unknown" ? ` · ${esc(v.git_sha)}` : "";
+  const ver = v?.version ? `v${v.version}${sha}` : "";
   const upd = v?.update_available && v.latest_version
     ? `<a class="upd" href="${esc(v.release_url || "#")}" target="_blank" rel="noopener">update available: ${esc(v.latest_version)}</a>`
     : "";

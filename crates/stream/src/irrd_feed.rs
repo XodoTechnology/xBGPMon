@@ -80,6 +80,7 @@ impl Connector for IrrdFeed {
         let base = self.base();
         let mut seen: Seen = HashMap::new();
         let mut updates: u64 = 0;
+        let mut last_poll_at: Option<String> = None;
 
         loop {
             let list = rx.borrow().clone();
@@ -96,7 +97,7 @@ impl Connector for IrrdFeed {
                     connected: true,
                     detail: Some(format!("polling {} prefixes", list.len())),
                     updates,
-                    last_update_at: None,
+                    last_update_at: last_poll_at.clone(),
                 }))
                 .await;
 
@@ -121,6 +122,7 @@ impl Connector for IrrdFeed {
             // grow without bound and stale withdrawals can't fire.
             seen.retain(|p, _| polled.contains(p.as_str()));
             updates += round_updates;
+            last_poll_at = Some(chrono::Utc::now().to_rfc3339());
             info!("{}: poll round done, {} updates", self.name, round_updates);
             tokio::time::sleep(Duration::from_secs(self.interval())).await;
         }
