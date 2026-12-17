@@ -272,17 +272,17 @@ impl Engine {
 
     // ---------- watch CRUD ----------
 
-    /// Create or update a watch (id==0 -> create). Rebuilds trie
-    /// entries and republishes the prefix feed.
+    /// Create or update a watch (id==0 -> create, or upsert by prefix
+    /// when the store matches an existing row). Rebuilds trie entries
+    /// and republishes the prefix feed.
     pub async fn upsert_watch(&self, mut w: Watch) -> anyhow::Result<i64> {
-        let old = if w.id != 0 {
-            self.inner.watches.get(&w.id).map(|r| r.clone())
-        } else {
-            None
-        };
         let id = self.inner.store.upsert_watch(&mut w)?;
-        if let Some(o) = old {
-            if let Some(p) = o.pfx {
+        // Drop the stale trie entry for this watch id. Looking up by id
+        // (rather than by the request's id field) also covers the
+        // prefix-upsert path where w.id was 0 on entry: without this a
+        // disabled watch stayed subscribed.
+        if let Some(old) = self.inner.watches.get(&id) {
+            if let Some(p) = old.value().pfx {
                 self.inner.trie.write().await.remove(&p, id);
             }
         }

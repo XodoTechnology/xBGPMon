@@ -69,6 +69,11 @@ single-binary HTTP+WebSocket API.
   `{database}.roas` every `roa_snapshot_secs` (default 600) together
   with the RTR session serial, so restarts resume with an incremental
   Serial Query instead of a full table sync.
+- **Bulk watch import**: `POST /api/watches/bulk` accepts `items[]`
+  (same shape as `POST /api/watches`) or free-form `text` lines
+  (`prefix [asn] [label...]`, `#` comments, max 1000). Upserts by
+  prefix and reports per-item created/updated/error; the Watches page
+  has an Import dialog.
 
 ## Quick start
 

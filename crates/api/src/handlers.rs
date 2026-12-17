@@ -6,7 +6,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use xbgpmon_core::*;
+use xbgpmon_pfx as pfx;
 use xbgpmon_store::{Store, User};
 
 use crate::auth::{self, SESSION_COOKIE, SESSION_TTL_SECS};
@@ -175,6 +177,111 @@ pub async fn delete_watch(State(s): State<AppState>, Path(id): Path<i64>) -> Res
         Ok(false) => not_found("watch"),
         Err(e) => err(e),
     }
+}
+
+// ---------- bulk watch import ----------
+
+const MAX_BULK_WATCHES: usize = 1000;
+
+#[derive(Deserialize)]
+pub struct BulkWatchBody {
+    /// Structured items, same shape as POST /api/watches.
+    pub items: Option<Vec<WatchBody>>,
+    /// Free-form text, one watch per line:
+    ///   "prefix [asn] [label words...]"   ('#' starts a comment)
+    pub text: Option<String>,
+}
+
+/// Parse one bulk-import text line. Second token becomes the ASN only
+/// when it is a bare u32; everything after is the label.
+fn parse_watch_line(line: &str) -> Option<WatchBody> {
+    let clean = line.split('#').next().unwrap_or("").trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut toks = clean.split_whitespace();
+    let prefix = toks.next()?.to_string();
+    let rest: Vec<&str> = toks.collect();
+    let (asn, label_at) = match rest.first().and_then(|t| t.parse::<u32>().ok()) {
+        Some(a) => (Some(a), 1usize),
+        None => (None, 0usize),
+    };
+    let label = rest[label_at.min(rest.len())..].join(" ");
+    Some(WatchBody {
+        prefix,
+        asn,
+        label: if label.is_empty() { None } else { Some(label) },
+        group: None,
+        enabled: None,
+        monitors: None,
+    })
+}
+
+/// POST /api/watches/bulk -- upsert many watches at once. Existing
+/// prefixes are updated in place (same semantics as POST /watches).
+/// Per-item failures are reported, never abort the batch.
+pub async fn bulk_import_watches(
+    State(s): State<AppState>,
+    Json(b): Json<BulkWatchBody>,
+) -> Response {
+    let mut bodies: Vec<WatchBody> = Vec::new();
+    if let Some(items) = b.items {
+        bodies.extend(items);
+    }
+    if let Some(text) = b.text {
+        bodies.extend(text.lines().filter_map(parse_watch_line));
+    }
+    if bodies.is_empty() {
+        return bad_request("nothing to import (provide items[] or text)");
+    }
+    if bodies.len() > MAX_BULK_WATCHES {
+        return bad_request(&format!("too many watches (max {MAX_BULK_WATCHES})"));
+    }
+    let mut seen: HashSet<String> = s
+        .store
+        .list_watches(true)
+        .map(|ws| ws.into_iter().map(|w| w.prefix).collect())
+        .unwrap_or_default();
+
+    let mut results = Vec::with_capacity(bodies.len());
+    let (mut created, mut updated, mut failed) = (0u32, 0u32, 0u32);
+    for wb in bodies {
+        let canon = pfx::range(&wb.prefix).map(|r| r.text);
+        let mut w = watch_from_body(0, wb);
+        let orig_prefix = w.prefix.clone();
+        match s.engine.upsert_watch(w.clone()).await {
+            Ok(id) => {
+                w.id = id;
+                let is_update = canon.as_deref().is_some_and(|c| seen.contains(c));
+                if let Some(c) = canon {
+                    seen.insert(c);
+                }
+                if is_update {
+                    updated += 1;
+                } else {
+                    created += 1;
+                }
+                results.push(json!({
+                    "prefix": w.prefix, "id": id,
+                    "action": if is_update { "updated" } else { "created" },
+                }));
+            }
+            Err(e) => {
+                failed += 1;
+                results.push(json!({
+                    "prefix": orig_prefix, "action": "error",
+                    "error": e.to_string(),
+                }));
+            }
+        }
+    }
+    Json(json!({
+        "results": results,
+        "created": created,
+        "updated": updated,
+        "failed": failed,
+    }))
+    .into_response()
 }
 
 // ---------- monitors ----------

@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(handlers::metrics))
         // watches CRUD
         .route("/watches", get(handlers::list_watches).post(handlers::create_watch))
+        .route("/watches/bulk", post(handlers::bulk_import_watches))
         .route(
             "/watches/{id}",
             get(handlers::get_watch)

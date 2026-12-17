@@ -195,6 +195,7 @@ pub struct Watch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WatchMonitors {
     pub hijack: bool,
     pub visibility: bool,

@@ -197,6 +197,7 @@ pages.watches = async (main) => {
   main.innerHTML = `
     <div class="toolbar">
       <button id="w-add">+ Add watch</button>
+      <button id="w-import" class="ghost">Import</button>
       <span class="spacer"></span>
       <input type="search" id="w-filter" placeholder="filter prefix/label/asn">
     </div>
@@ -204,6 +205,7 @@ pages.watches = async (main) => {
       <tr><th>Prefix</th><th>ASN</th><th>Label</th><th>Group</th><th>Monitors</th><th>State</th><th></th></tr>
     </table></div>`;
   $("#w-add").onclick = () => watchForm(null, () => route());
+  $("#w-import").onclick = () => watchImport(() => route());
   $("#w-filter").oninput = renderWatchRows;
   await renderWatchRows();
 };
@@ -283,6 +285,29 @@ function watchForm(w, done) {
     if (isNew) await api("/watches", { method: "POST", body });
     else await api(`/watches/${w.id}`, { method: "PUT", body });
     toast("watch saved"); done();
+  });
+}
+
+function watchImport(done) {
+  openModal("Import watches", `
+    <p class="sub">One watch per line: <code>prefix [asn] [label...]</code>.
+    '#' starts a comment. Existing prefixes are updated in place.
+    Max 1000 per import.</p>
+    <textarea id="f-import" rows="12" style="width:100%" placeholder="1.1.1.0/24 13335 cloudflare&#10;9.9.9.0/24 quad9&#10;# comment line"></textarea>
+    <div id="f-import-result"></div>
+  `, async () => {
+    const text = $("#f-import").value;
+    const r = await api("/watches/bulk", { method: "POST", body: { text } });
+    const errs = (r.results || []).filter((x) => x.action === "error");
+    if (errs.length) {
+      // throw keeps the modal open (openModal only clears on success)
+      $("#f-import-result").innerHTML = errs.slice(0, 10).map((e) =>
+        `<div class="sub">${esc(e.prefix)}: ${esc(e.error)}</div>`).join("") +
+        (errs.length > 10 ? `<div class="sub">...and ${errs.length - 10} more</div>` : "");
+      throw new Error(`${r.created} created, ${r.updated} updated, ${r.failed} failed -- fix and retry`);
+    }
+    toast(`imported: ${r.created} new, ${r.updated} updated`);
+    done();
   });
 }
 

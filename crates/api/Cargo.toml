@@ -10,6 +10,7 @@ xbgpmon-core.workspace = true
 xbgpmon-store.workspace = true
 xbgpmon-engine.workspace = true
 xbgpmon-enrich.workspace = true
+xbgpmon-pfx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
