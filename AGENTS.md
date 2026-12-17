@@ -73,6 +73,12 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   secret set (hyper lowercases header names on the wire). List reloads
   at boot, on CRUD via `engine.reload_notifiers()`, and every 60s.
   Manual API resolves dispatch via `engine.notify_alert`.
+  `groups[]` routes by alert.group (empty = all). Failed POSTs enqueue
+  into `webhook_queue` (body+ctype snapshot, attempts/next_attempt/
+  dead); `NotifierHub::drain_queue` runs on the 30s ticker tick,
+  re-reads the notifier (url/secret may have changed), retries with
+  RETRY_BACKOFF [30,120,600,1800,7200,21600,86400]s, dead-letters after
+  8. Queue depth -> `xbgpmon_webhook_queue_{pending,dead}` metrics.
 - **`/api/metrics`**: Prometheus text (public GET). `/api/rib/prefixes`
   lists tracked RIB prefixes.
 - **Peer-count semantics**: RIB peers are (source,collector,peer)

@@ -144,7 +144,7 @@ impl Engine {
 
         let inner = Arc::new(Inner {
             cfg,
-            store,
+            store: Arc::clone(&store),
             irrd,
             roas,
             watches,
@@ -159,7 +159,7 @@ impl Engine {
             last_roa_sig: DashMap::new(),
             broadcast,
             prefix_tx,
-            notifiers: notify::NotifierHub::new(),
+            notifiers: notify::NotifierHub::new(Arc::clone(&store)),
             started: Instant::now(),
             started_at: chrono::Utc::now().to_rfc3339(),
             tasks: Mutex::new(Vec::new()),
@@ -684,6 +684,7 @@ impl Inner {
                 let mut last_roa = Instant::now() - Duration::from_secs(3600);
                 let mut last_notify = Instant::now() - Duration::from_secs(3600);
                 let mut last_notifiers = Instant::now() - Duration::from_secs(120);
+                let mut last_webhooks = Instant::now() - Duration::from_secs(3600);
                 let mut stat_ticks = 0u64;
                 loop {
                     tick.tick().await;
@@ -727,6 +728,13 @@ impl Inner {
                         let _ = Engine { inner: Arc::clone(&inner) }
                             .reload_notifiers()
                             .await;
+                    }
+                    if last_webhooks.elapsed() >= Duration::from_secs(30) {
+                        last_webhooks = Instant::now();
+                        let n = inner.notifiers.drain_queue().await;
+                        if n > 0 {
+                            info!("webhook queue: delivered {n} retry(s)");
+                        }
                     }
                 }
             }));

@@ -9,7 +9,9 @@
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use std::sync::Arc;
 use xbgpmon_core::{Alert, Notifier};
+use xbgpmon_store::Store;
 
 /// What happened to the alert -- drives `event` in json payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,17 +31,24 @@ impl NotifyEvent {
     }
 }
 
-/// Loaded notifier set + shared HTTP client. Cheap to clone the
-/// client; the notifier list itself is swapped atomically by the
-/// engine's reload tick.
+/// Retry backoff (seconds) for failed webhook deliveries, indexed by
+/// attempt count. After the last entry the delivery is dead-lettered.
+/// Mirrors irrdb3's webhook_queue schedule (shorter tail for a
+/// monitoring tool where stale alerts matter less).
+const RETRY_BACKOFF: [i64; 7] = [30, 120, 600, 1800, 7200, 21600, 86400];
+
+/// Loaded notifier set + shared HTTP client + delivery queue store.
+/// Cheap to clone the client; the notifier list itself is swapped
+/// atomically by the engine's reload tick.
 #[derive(Clone)]
 pub struct NotifierHub {
     pub client: reqwest::Client,
     pub list: std::sync::Arc<tokio::sync::RwLock<Vec<Notifier>>>,
+    pub store: Arc<Store>,
 }
 
 impl NotifierHub {
-    pub fn new() -> Self {
+    pub fn new(store: Arc<Store>) -> Self {
         Self {
             client: reqwest::Client::builder()
                 .user_agent(concat!("xbgpmon/", env!("CARGO_PKG_VERSION")))
@@ -47,14 +56,17 @@ impl NotifierHub {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             list: std::sync::Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            store,
         }
     }
 
     /// Fire-and-forget dispatch to every matching notifier. Never
-    /// blocks the caller: each POST runs on its own task.
+    /// blocks the caller: each POST runs on its own task. Failed
+    /// deliveries are queued in SQLite for `drain_queue` retries.
     pub fn dispatch(&self, alert: &Alert, ev: NotifyEvent) {
         let client = self.client.clone();
         let list = self.list.clone();
+        let store = self.store.clone();
         let alert = alert.clone();
         tokio::spawn(async move {
             let notifiers = list.read().await.clone();
@@ -72,14 +84,88 @@ impl NotifierHub {
                         .unwrap_or(false)
             }) {
                 let client = client.clone();
+                let store = store.clone();
                 let alert = alert.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = post(&client, &n, &alert, ev).await {
+                    let (body, ct) = match payload(&n, &alert, ev) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!("notifier '{}': payload: {e:#}", n.name);
+                            return;
+                        }
+                    };
+                    if let Err(e) = deliver(&client, &n, &body, ct).await {
                         tracing::warn!("notifier '{}': {e:#}", n.name);
+                        if n.id > 0 {
+                            if let Err(qe) = store.enqueue_webhook(
+                                n.id,
+                                &body,
+                                ct,
+                                RETRY_BACKOFF[0],
+                            ) {
+                                tracing::warn!("notifier '{}': queue failed: {qe}", n.name);
+                            }
+                        }
                     }
                 });
             }
         });
+    }
+
+    /// Retry queued deliveries whose next_attempt has passed.
+    /// Returns the number delivered this pass. Called on the engine
+    /// ticker; safe to call concurrently (rows are re-checked).
+    pub async fn drain_queue(&self) -> usize {
+        let now = chrono::Utc::now().timestamp();
+        let due = match self.store.due_webhooks(now, 50) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("webhook queue read failed: {e}");
+                return 0;
+            }
+        };
+        let mut delivered = 0usize;
+        for d in due {
+            // Re-read the notifier: url/secret/enabled may have changed
+            // since enqueue. Missing or disabled -> drop the delivery.
+            let n = match self.store.get_notifier(d.notifier_id) {
+                Ok(Some(n)) if n.enabled => n,
+                _ => {
+                    let _ = self.store.webhook_delivered(d.id);
+                    continue;
+                }
+            };
+            match deliver(&self.client, &n, &d.body, &d.content_type).await {
+                Ok(()) => {
+                    let _ = self.store.webhook_delivered(d.id);
+                    delivered += 1;
+                }
+                Err(e) => {
+                    let attempts = d.attempts + 1;
+                    let dead = attempts as usize > RETRY_BACKOFF.len();
+                    let next = if dead {
+                        now
+                    } else {
+                        now + RETRY_BACKOFF[(attempts - 1) as usize]
+                    };
+                    if dead {
+                        tracing::warn!(
+                            "webhook #{id} to notifier {nid} dead-lettered after {attempts} attempts: {e}",
+                            id = d.id,
+                            nid = d.notifier_id
+                        );
+                    }
+                    let _ = self.store.webhook_retry(
+                        d.id,
+                        attempts,
+                        next,
+                        &e.to_string(),
+                        dead,
+                    );
+                }
+            }
+        }
+        delivered
     }
 
     /// Replace the active notifier list (engine reload tick).
@@ -88,17 +174,17 @@ impl NotifierHub {
     }
 }
 
-async fn post(
+/// POST an already-rendered payload with fresh HMAC headers.
+async fn deliver(
     client: &reqwest::Client,
     n: &Notifier,
-    alert: &Alert,
-    ev: NotifyEvent,
+    body: &str,
+    content_type: &str,
 ) -> anyhow::Result<()> {
-    let (body, content_type) = payload(n, alert, ev)?;
     let mut req = client
         .post(&n.url)
         .header(reqwest::header::CONTENT_TYPE, content_type)
-        .body(body.clone());
+        .body(body.to_string());
     if let Some(secret) = n.secret.as_deref().filter(|s| !s.is_empty()) {
         let ts = chrono::Utc::now().timestamp().to_string();
         let sig = sign(secret, &format!("{ts}.{body}"));

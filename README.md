@@ -37,8 +37,12 @@ single-binary HTTP+WebSocket API.
 - **Notifications**: outbound webhooks (`/api/notifiers` CRUD, UI in
   Settings) fired on alert open / re-notify / resolve. Payload formats:
   `json` (full envelope), `slack`, `discord`, `text`; optional
-  `min_severity` floor and HMAC-SHA256 body signing
-  (`X-Xbgpmon-Signature`/`X-Xbgpmon-Timestamp`, irrdb3-style).
+  `min_severity` floor, per-notifier `groups` routing (empty = all),
+  and HMAC-SHA256 body signing (`X-Xbgpmon-Signature`/
+  `X-Xbgpmon-Timestamp`, irrdb3-style). Failed deliveries persist in a
+  SQLite `webhook_queue` and retry with backoff
+  (30s/2m/10m/30m/2h/6h/24h, dead-letter after 8 attempts); queue depth
+  is exported as `xbgpmon_webhook_queue_{pending,dead}` metrics.
 - **Metrics**: `GET /api/metrics` Prometheus text exposition
   (rates, tracked prefixes, watches, alerts, per-source status).
 - **Web dashboard**: overview stats, watch CRUD, alert feed with

@@ -129,6 +129,20 @@ CREATE TABLE IF NOT EXISTS notifiers (
     enabled       INTEGER NOT NULL DEFAULT 1,
     created_at    TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS webhook_queue (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    notifier_id   INTEGER NOT NULL,
+    body          TEXT NOT NULL,
+    content_type  TEXT NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    next_attempt  INTEGER NOT NULL,
+    last_error    TEXT,
+    dead          INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    delivered_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_wq_due ON webhook_queue(dead, next_attempt);
 "#;
 
 impl Store {
@@ -369,6 +383,95 @@ impl Store {
     pub fn delete_notifier(&self, id: i64) -> Result<bool> {
         let c = self.lock();
         Ok(c.execute("DELETE FROM notifiers WHERE id=?1", params![id])? > 0)
+    }
+
+    // ---------- webhook delivery queue ----------
+
+    /// Queue a failed webhook delivery for retry. First retry is
+    /// scheduled `first_delay_secs` out.
+    pub fn enqueue_webhook(
+        &self,
+        notifier_id: i64,
+        body: &str,
+        content_type: &str,
+        first_delay_secs: i64,
+    ) -> Result<()> {
+        let c = self.lock();
+        c.execute(
+            "INSERT INTO webhook_queue(notifier_id,body,content_type,attempts,next_attempt,created_at) VALUES(?1,?2,?3,0,?4,?5)",
+            params![
+                notifier_id,
+                body,
+                content_type,
+                Utc::now().timestamp() + first_delay_secs,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deliveries due for retry (not dead, next_attempt <= now).
+    pub fn due_webhooks(&self, now: i64, limit: usize) -> Result<Vec<WebhookDelivery>> {
+        let c = self.lock();
+        let mut st = c.prepare(
+            "SELECT id,notifier_id,body,content_type,attempts FROM webhook_queue \
+             WHERE dead=0 AND delivered_at IS NULL AND next_attempt<=?1 \
+             ORDER BY id LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![now, limit as i64], |r| {
+            Ok(WebhookDelivery {
+                id: r.get(0)?,
+                notifier_id: r.get(1)?,
+                body: r.get(2)?,
+                content_type: r.get(3)?,
+                attempts: r.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Mark a queued delivery as successfully delivered.
+    pub fn webhook_delivered(&self, id: i64) -> Result<()> {
+        let c = self.lock();
+        c.execute(
+            "UPDATE webhook_queue SET delivered_at=?2 WHERE id=?1",
+            params![id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Record a failed attempt: bump counter, schedule next try (or
+    /// dead-letter when `dead` is set).
+    pub fn webhook_retry(
+        &self,
+        id: i64,
+        attempts: i64,
+        next_attempt: i64,
+        last_error: &str,
+        dead: bool,
+    ) -> Result<()> {
+        let c = self.lock();
+        c.execute(
+            "UPDATE webhook_queue SET attempts=?2,next_attempt=?3,last_error=?4,dead=?5 WHERE id=?1",
+            params![id, attempts, next_attempt, last_error, dead as i64],
+        )?;
+        Ok(())
+    }
+
+    /// (pending, dead-lettered) queue depth for metrics.
+    pub fn webhook_queue_stats(&self) -> Result<(i64, i64)> {
+        let c = self.lock();
+        let pending: i64 = c.query_row(
+            "SELECT COUNT(*) FROM webhook_queue WHERE dead=0 AND delivered_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let dead: i64 = c.query_row(
+            "SELECT COUNT(*) FROM webhook_queue WHERE dead=1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((pending, dead))
     }
 
     // ---------- alerts ----------
@@ -760,6 +863,16 @@ impl Store {
             .verify_password(password.as_bytes(), &parsed)
             .is_ok()
     }
+}
+
+/// A queued webhook delivery awaiting retry.
+#[derive(Debug, Clone)]
+pub struct WebhookDelivery {
+    pub id: i64,
+    pub notifier_id: i64,
+    pub body: String,
+    pub content_type: String,
+    pub attempts: i64,
 }
 
 /// A user account row.

@@ -83,6 +83,14 @@ pub async fn metrics(State(s): State<AppState>) -> Response {
             name, src.updates
         ));
     }
+    if let Ok((pending, dead)) = s.store.webhook_queue_stats() {
+        o.push_str("# HELP xbgpmon_webhook_queue_pending Webhook deliveries awaiting retry\n");
+        o.push_str("# TYPE xbgpmon_webhook_queue_pending gauge\n");
+        o.push_str(&format!("xbgpmon_webhook_queue_pending {pending}\n"));
+        o.push_str("# HELP xbgpmon_webhook_queue_dead Webhook deliveries dead-lettered\n");
+        o.push_str("# TYPE xbgpmon_webhook_queue_dead gauge\n");
+        o.push_str(&format!("xbgpmon_webhook_queue_dead {dead}\n"));
+    }
     (
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
         o,
