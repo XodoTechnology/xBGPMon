@@ -579,6 +579,30 @@ impl Store {
         Ok(ids)
     }
 
+    /// Delete resolved alerts last seen more than `days` ago.
+    /// RFC3339 timestamps compare correctly as strings (all writes go
+    /// through Utc::now().to_rfc3339()). Open alerts are kept.
+    /// Returns the number of rows deleted.
+    pub fn purge_resolved_alerts_older_than(&self, days: i64) -> Result<u64> {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        let c = self.lock();
+        Ok(c.execute(
+            "DELETE FROM alerts WHERE state='resolved' AND last_seen < ?1",
+            params![cutoff],
+        )? as u64)
+    }
+
+    /// Count resolved alerts eligible for purge at `days` retention.
+    pub fn count_purgeable_alerts(&self, days: i64) -> Result<u64> {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        let c = self.lock();
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM alerts WHERE state='resolved' AND last_seen < ?1",
+            params![cutoff],
+            |r| r.get::<_, i64>(0),
+        )? as u64)
+    }
+
     pub fn list_alerts(
         &self,
         state: Option<&str>,
@@ -996,4 +1020,48 @@ fn base64_url(data: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use xbgpmon_core::*;
+
+    fn alert(dedup: &str) -> Alert {
+        Alert {
+            id: 0,
+            kind: "hijack".into(),
+            severity: Severity::High,
+            state: AlertState::Open,
+            watch_id: None,
+            prefix: Some("203.0.113.0/24".into()),
+            asn: Some(64512),
+            summary: "test".into(),
+            detail: json!({}),
+            group: Some("default".into()),
+            dedup_key: dedup.into(),
+            first_seen: String::new(),
+            last_seen: String::new(),
+            count: 1,
+            acked_by: None,
+            acked_at: None,
+            silenced_until: None,
+        }
+    }
+
+    #[test]
+    fn purge_removes_only_resolved() {
+        let s = Store::open(":memory:").unwrap();
+        let (resolved, _) = s.raise_alert(&alert("k-res")).unwrap();
+        let (open, _) = s.raise_alert(&alert("k-open")).unwrap();
+
+        s.resolve_alerts_by_keys(&["k-res".to_string()]).unwrap();
+        // days=-1 puts the cutoff in the future: every resolved row is
+        // eligible, open rows must survive regardless.
+        let n = s.purge_resolved_alerts_older_than(-1).unwrap();
+        assert_eq!(n, 1);
+        assert!(s.get_alert(resolved.id).unwrap().is_none());
+        assert!(s.get_alert(open.id).unwrap().is_some());
+    }
 }

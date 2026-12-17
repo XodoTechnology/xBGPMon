@@ -100,6 +100,8 @@ See `xbgpmon.toml.example`. Key knobs:
 - `irrd3_url` / `rtr_addr` -- enrichment endpoints (defaults target
   irrd3.net)
 - `fadeoff_secs`, `notify_interval_secs` -- alert throttling
+- `alert_retention_days` -- resolved-alert retention (default 30, 0 =
+  keep forever; `POST /api/alerts/purge` for manual runs)
 - `bootstrap_admin_token` -- optional token gating first-run bootstrap
 
 ## Monitor semantics (vs bgpalerter)

@@ -419,6 +419,9 @@ pub struct Config {
     pub notify_interval_secs: i64,
     /// Fade-off: minimum seconds between repeats of the same dedup key.
     pub fadeoff_secs: i64,
+    /// Delete resolved alerts older than this many days (0 keeps all).
+    /// Open alerts are never purged.
+    pub alert_retention_days: i64,
     /// BGP sources to enable at boot.
     pub sources: Vec<SourceConfig>,
     /// RTR refresh hint is handled inside enrich; keep a clone of the
@@ -442,6 +445,7 @@ impl Default for Config {
             roa_snapshot_secs: 600,
             notify_interval_secs: 86400,
             fadeoff_secs: 360,
+            alert_retention_days: 30,
             sources: vec![SourceConfig {
                 name: "ris".into(),
                 kind: "ris_live".into(),

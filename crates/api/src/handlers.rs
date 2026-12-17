@@ -408,6 +408,34 @@ pub async fn alert_counts(State(s): State<AppState>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+pub struct PurgeAlertsBody {
+    /// Retention in days; defaults to the configured
+    /// alert_retention_days. Must be > 0.
+    pub days: Option<i64>,
+}
+
+/// Manually purge resolved alerts older than the retention window.
+pub async fn purge_alerts(
+    State(s): State<AppState>,
+    body: Option<Json<PurgeAlertsBody>>,
+) -> Response {
+    let days = body
+        .and_then(|b| b.days)
+        .unwrap_or(s.cfg.alert_retention_days);
+    if days <= 0 {
+        return bad_request("retention must be > 0 days");
+    }
+    match s.store.purge_resolved_alerts_older_than(days) {
+        Ok(n) => {
+            let remaining = s.store.count_purgeable_alerts(days).unwrap_or(0);
+            Json(json!({"purged": n, "days": days, "still_eligible": remaining}))
+                .into_response()
+        }
+        Err(e) => err(e),
+    }
+}
+
 pub async fn get_alert(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
     match s.store.get_alert(id) {
         Ok(Some(a)) => Json(a).into_response(),

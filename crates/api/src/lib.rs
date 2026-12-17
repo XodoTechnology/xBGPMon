@@ -65,6 +65,7 @@ pub fn router(state: AppState) -> Router {
         // alerts
         .route("/alerts", get(handlers::list_alerts))
         .route("/alerts/counts", get(handlers::alert_counts))
+        .route("/alerts/purge", post(handlers::purge_alerts))
         .route(
             "/alerts/{id}/state",
             post(handlers::set_alert_state),

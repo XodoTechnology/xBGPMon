@@ -717,6 +717,7 @@ impl Inner {
                 let mut last_notifiers = Instant::now() - Duration::from_secs(120);
                 let mut last_webhooks = Instant::now() - Duration::from_secs(3600);
                 let mut last_roa_snap = Instant::now() - Duration::from_secs(3600);
+                let mut last_purge = Instant::now() - Duration::from_secs(3600);
                 let mut stat_ticks = 0u64;
                 loop {
                     tick.tick().await;
@@ -766,6 +767,19 @@ impl Inner {
                         let n = inner.notifiers.drain_queue().await;
                         if n > 0 {
                             info!("webhook queue: delivered {n} retry(s)");
+                        }
+                    }
+                    if last_purge.elapsed() >= Duration::from_secs(3600) {
+                        last_purge = Instant::now();
+                        let days = inner.cfg.alert_retention_days;
+                        if days > 0 {
+                            match inner.store.purge_resolved_alerts_older_than(days) {
+                                Ok(n) if n > 0 => {
+                                    info!("alert retention: purged {n} resolved alert(s)")
+                                }
+                                Err(e) => warn!("alert purge failed: {e}"),
+                                _ => {}
+                            }
                         }
                     }
                     let snap_secs = inner.cfg.roa_snapshot_secs;

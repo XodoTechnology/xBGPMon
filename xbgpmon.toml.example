@@ -32,6 +32,11 @@ notify_interval_secs = 86400
 # Minimum seconds between repeats of the same alert condition
 fadeoff_secs = 360
 
+# Delete resolved alerts older than this many days (0 keeps all;
+# open alerts are never purged). Also purgeable manually via
+# POST /api/alerts/purge {"days": N}.
+alert_retention_days = 30
+
 # ---- BGP data sources ----
 # Each source: name, kind, enabled, params.
 #
