@@ -119,6 +119,13 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   (null-safe Option<String>: deletes have after=null). Caps:
   MAX_EVENTS_PER_POLL=5000 (cursor only passes processed ids),
   MAX_ALERTS_PER_POLL=200.
+- **ASPA monitor**: `aspa` watch flag; per-AS in path with an ASPA
+  object (`RoaSet::aspa`), the immediate upstream neighbor (path[i-1],
+  or `peer_asn` for i==0) must be in `providers`. Kind=`aspa`
+  sev=high, dedup `aspa:{wid}:{prefix}:{customer_asn}`. irrd3.net's
+  RTR currently serves 0 ASPA objects -- coverage depends on the
+  configured RTR publishing them (snapshot codec already round-trips
+  them).
 - **newprefix/asn-monitor one-shot state is in-memory** -- re-fires
   after restart (by design for v1).
 - RIS Live practical sub cap ~10k prefixes (engine truncates feed).

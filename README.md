@@ -35,6 +35,11 @@ single-binary HTTP+WebSocket API.
     deleted. Polled from the IRRd3 `/api/events` feed every
     `irr_poll_secs` (default 60); the journal cursor persists across
     restarts and matched alerts embed the before/after object text.
+  - `aspa` -- ASPA path validation (RFC 9230): alerts (kind `aspa`,
+    high severity) when an AS in the announced path has an ASPA
+    object and its immediate upstream neighbor (next AS left in the
+    path, or the peer ASN for the leftmost) is not a declared
+    provider. Uses ASPA objects synced from the RTR endpoint.
   - `misconfiguration` (asn monitor) -- monitored ASNs announcing
     prefixes with no covering IRR route object (`/api/route`)
 - **Alert pipeline**: dedup keys, severity, ack/silence/resolve,
@@ -113,6 +118,7 @@ See `xbgpmon.toml.example`. Key knobs:
 | monitorPath / path-neighbors | `path_match` / `path_neighbors` watch flags |
 | monitorMOAS | `moas` watch flag |
 | -- (irrdb3 ObjWatch equivalent) | `irr` watch flag |
+| -- (RFC 9230 ASPA validation) | `aspa` watch flag |
 | monitorRPIC/RPKI | `rpki` watch flag over live RTR ROA set |
 | monitorROAS | `roa` monitor instance (periodic ROA diff) |
 

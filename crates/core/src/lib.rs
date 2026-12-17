@@ -208,6 +208,11 @@ pub struct WatchMonitors {
     /// this watch (polled from the IRRd3 /api/events feed).
     #[serde(default)]
     pub irr: bool,
+    /// ASPA path validation (RFC 9230): alert when an AS in the path
+    /// has an ASPA object and its upstream neighbor is not a declared
+    /// provider.
+    #[serde(default)]
+    pub aspa: bool,
     /// Custom AS-path regex (monitorPath equivalent).
     pub path_match: Option<String>,
 }
@@ -222,6 +227,7 @@ impl Default for WatchMonitors {
             path_neighbors: false,
             moas: false,
             irr: false,
+            aspa: false,
             path_match: None,
         }
     }

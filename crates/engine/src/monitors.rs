@@ -356,6 +356,53 @@ pub async fn on_event(ctx: &MonCtx<'_>, ev: &BgpEvent, matching: &[i64]) -> Vec<
             }
         }
 
+        // ---------- aspa ----------
+        // RFC 9230 path validation: for each AS in the sequence that
+        // has an ASPA object, its immediate upstream neighbor (the
+        // next AS to the left, or the peer ASN for the leftmost) must
+        // be a declared provider.
+        if w.monitors.aspa && ev.kind == EventKind::Announce && !ev.path.is_empty() {
+            for (i, &asn) in ev.path.0.iter().enumerate() {
+                let Some(aspa) = ctx.roas.aspa(asn) else {
+                    continue;
+                };
+                let upstream = if i > 0 {
+                    Some(ev.path.0[i - 1])
+                } else {
+                    ev.peer_asn
+                };
+                let Some(u) = upstream else { continue };
+                if !aspa.providers.contains(&u) {
+                    let dedup = format!(
+                        "aspa:{}:{}:{}",
+                        w.id,
+                        ev.prefix.text(),
+                        asn
+                    );
+                    out.push(alert(
+                        "aspa",
+                        Severity::High,
+                        Some(w),
+                        Some(ev.prefix.text()),
+                        Some(asn),
+                        format!(
+                            "ASPA violation for {}: AS{} reached via AS{} not in declared providers",
+                            ev.prefix.text(), asn, u
+                        ),
+                        json!({
+                            "customer_asn": asn,
+                            "upstream_asn": u,
+                            "providers": aspa.providers,
+                            "path": ev.path.to_space_string(),
+                            "peer": ev.peer,
+                            "watch_prefix": w.prefix,
+                        }),
+                        dedup,
+                    ));
+                }
+            }
+        }
+
         // ---------- path_match ----------
         if let Some(pat) = &w.monitors.path_match {
             if ev.kind == EventKind::Announce && !ev.path.is_empty() {
@@ -693,4 +740,105 @@ pub async fn roa_diff_sweep(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dashmap::DashSet;
+
+    fn watch() -> Watch {
+        let mut m = WatchMonitors::default();
+        m.hijack = false;
+        m.visibility = false;
+        m.rpki = false;
+        m.aspa = true;
+        Watch {
+            id: 1,
+            prefix: "203.0.113.0/24".into(),
+            pfx: Prefix::parse("203.0.113.0/24"),
+            asn: Some(65000),
+            label: None,
+            group: None,
+            monitors: m,
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn ev(path: Vec<u32>, peer_asn: Option<u32>) -> BgpEvent {
+        BgpEvent {
+            kind: EventKind::Announce,
+            source: "test".into(),
+            collector: None,
+            peer: Some("1.2.3.4".into()),
+            peer_asn,
+            prefix: Prefix::parse("203.0.113.0/24").unwrap(),
+            path: AsPath::new(path.clone()),
+            origin: path.last().copied(),
+            next_hop: None,
+            communities: vec![],
+            possible_ris: false,
+            ts: 0,
+        }
+    }
+
+    async fn ctx<'a>(
+        rib: &'a Rib,
+        roas: &'a RoaSet,
+        irrd: &'a IrrdClient,
+        state: &'a MonitorState,
+        watches: &'a DashMap<i64, Watch>,
+        asns: &'a DashSet<u32>,
+        group: &'a str,
+    ) -> MonCtx<'a> {
+        MonCtx {
+            rib,
+            roas,
+            irrd,
+            state,
+            default_group: group,
+            watches,
+            monitored_asns: asns,
+        }
+    }
+
+    #[tokio::test]
+    async fn aspa_provider_ok_and_violation() {
+        let rib = Rib::new();
+        let mut roas = RoaSet::default();
+        roas.add_aspa(65000, vec![64512]);
+        let irrd = IrrdClient::new("http://127.0.0.1:1").unwrap();
+        let state = MonitorState::new();
+        let watches: DashMap<i64, Watch> = DashMap::new();
+        watches.insert(1, watch());
+        let asns = DashSet::new();
+        let group = "default".to_string();
+
+        // Compliant: 65000 reached via declared provider 64512.
+        let c = ctx(&rib, &roas, &irrd, &state, &watches, &asns, &group).await;
+        let ok = on_event(&c, &ev(vec![64512, 65000], Some(64512)), &[1]).await;
+        assert!(ok.iter().all(|a| a.kind != "aspa"), "unexpected aspa alert: {ok:?}");
+
+        // Violation: upstream 64496 not in providers.
+        let bad = on_event(&c, &ev(vec![64496, 65000], Some(64496)), &[1]).await;
+        let hit = bad.iter().find(|a| a.kind == "aspa").expect("expected aspa alert");
+        assert_eq!(hit.severity, Severity::High);
+        assert_eq!(hit.dedup_key, "aspa:1:203.0.113.0/24:65000");
+        assert_eq!(hit.detail["customer_asn"], 65000);
+        assert_eq!(hit.detail["upstream_asn"], 64496);
+
+        // Leftmost position: single-AS path, upstream is the peer ASN.
+        let c2 = ctx(&rib, &roas, &irrd, &state, &watches, &asns, &group).await;
+        let peer_ok = on_event(&c2, &ev(vec![65000], Some(64512)), &[1]).await;
+        assert!(peer_ok.iter().all(|a| a.kind != "aspa"));
+        let peer_bad = on_event(&c2, &ev(vec![65000], Some(64496)), &[1]).await;
+        assert!(peer_bad.iter().any(|a| a.kind == "aspa"));
+
+        // AS without ASPA object never alerts.
+        let c3 = ctx(&rib, &roas, &irrd, &state, &watches, &asns, &group).await;
+        let other = on_event(&c3, &ev(vec![64512, 64497], Some(64512)), &[1]).await;
+        assert!(other.iter().all(|a| a.kind != "aspa"));
+    }
 }

@@ -248,7 +248,7 @@ function watchForm(w, done) {
   const isNew = !w;
   w = w || { prefix: "", asn: null, label: "", group: "", enabled: true,
     monitors: { hijack: true, visibility: true, newprefix: false, rpki: true,
-      path_neighbors: false, moas: false, irr: false, path_match: null } };
+      path_neighbors: false, moas: false, irr: false, aspa: false, path_match: null } };
   const m = w.monitors || {};
   openModal(isNew ? "Add watch" : `Edit ${w.prefix}`, `
     <div class="form-row">
@@ -262,7 +262,7 @@ function watchForm(w, done) {
     <label><input type="checkbox" id="f-enabled" ${w.enabled ? "checked" : ""} style="width:auto"> enabled</label>
     <label>Monitors</label>
     <div class="checks">
-      ${["hijack", "visibility", "newprefix", "rpki", "path_neighbors", "moas", "irr"].map((k) => `
+      ${["hijack", "visibility", "newprefix", "rpki", "path_neighbors", "moas", "irr", "aspa"].map((k) => `
         <label><input type="checkbox" class="f-mon" data-k="${k}" ${m[k] ? "checked" : ""}> ${k}</label>`).join("")}
     </div>
     <label>AS-path regex (optional)</label>
@@ -294,7 +294,7 @@ pages.alerts = async (main) => {
         <option value="open" selected>open</option><option value="acked">acked</option>
         <option value="silenced">silenced</option><option value="resolved">resolved</option></select>
       <select id="a-kind"><option value="">all kinds</option>
-        ${["hijack","visibility","newprefix","rpki","roa","path","moas","irr","misconfiguration"].map((k) => `<option>${k}</option>`).join("")}</select>
+        ${["hijack","visibility","newprefix","rpki","roa","path","moas","irr","aspa","misconfiguration"].map((k) => `<option>${k}</option>`).join("")}</select>
       <input type="search" id="a-prefix" placeholder="prefix filter">
       <span class="spacer"></span>
       <button class="ghost" id="a-refresh">refresh</button>
