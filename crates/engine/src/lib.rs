@@ -127,6 +127,36 @@ impl Engine {
         let roas: SharedRoaSet =
             Arc::new(tokio::sync::RwLock::new(xbgpmon_enrich::roa::RoaSet::new()));
 
+        // ROA restart snapshot: a previous run may have left
+        // "{database}.roas". Loading it + seeding the RTR serial kv
+        // lets the client resume with a Serial Query (deltas only)
+        // instead of a full ~1M-PDU table sync. The snapshot is only
+        // as fresh as the last periodic write, but serial continuity
+        // keeps it correct: the server replays every delta since.
+        if cfg.database != ":memory:" {
+            let snap = format!("{}.roas", cfg.database);
+            match std::fs::read(&snap) {
+                Ok(bytes) => match xbgpmon_enrich::roa::RoaSet::import_snapshot(&bytes) {
+                    Some(set) if set.serial > 0 => {
+                        info!(
+                            "loaded ROA snapshot {} ({} ROAs, serial {})",
+                            snap,
+                            set.len(),
+                            set.serial
+                        );
+                        let serial = set.serial;
+                        match roas.try_write() {
+                            Ok(mut g) => *g = set,
+                            Err(_) => warn!("roa snapshot load skipped: lock contended"),
+                        }
+                        let _ = store.kv_set("rtr:last_serial", &serial.to_string());
+                    }
+                    _ => warn!("roa snapshot {} unreadable, will full-sync", snap),
+                },
+                Err(_) => {}
+            }
+        }
+
         let monitors = store.list_monitors()?;
         let state = MonitorState::new();
         let mut trie = WatchTrie::new();
@@ -686,6 +716,7 @@ impl Inner {
                 let mut last_notify = Instant::now() - Duration::from_secs(3600);
                 let mut last_notifiers = Instant::now() - Duration::from_secs(120);
                 let mut last_webhooks = Instant::now() - Duration::from_secs(3600);
+                let mut last_roa_snap = Instant::now() - Duration::from_secs(3600);
                 let mut stat_ticks = 0u64;
                 loop {
                     tick.tick().await;
@@ -735,6 +766,28 @@ impl Inner {
                         let n = inner.notifiers.drain_queue().await;
                         if n > 0 {
                             info!("webhook queue: delivered {n} retry(s)");
+                        }
+                    }
+                    let snap_secs = inner.cfg.roa_snapshot_secs;
+                    if snap_secs > 0 && last_roa_snap.elapsed() >= Duration::from_secs(snap_secs) {
+                        last_roa_snap = Instant::now();
+                        let db = inner.cfg.database.clone();
+                        if db != ":memory:" {
+                            let roas = Arc::clone(&inner.roas);
+                            let path = format!("{db}.roas");
+                            tokio::spawn(async move {
+                                let bytes = {
+                                    let g = roas.read().await;
+                                    if g.len() == 0 || g.serial <= 0 {
+                                        return;
+                                    }
+                                    g.export_snapshot()
+                                };
+                                let tmp = format!("{path}.tmp");
+                                if tokio::fs::write(&tmp, &bytes).await.is_ok() {
+                                    let _ = tokio::fs::rename(&tmp, &path).await;
+                                }
+                            });
                         }
                     }
                 }
@@ -810,14 +863,30 @@ impl Inner {
             }));
         }
 
-        // RTR client for RPKI ROA/ASPA sync. NOTE: no serial
-        // persistence -- the ROA set is in-memory, so every boot needs
-        // a full ResetQuery table sync; a bare serial would leave us
-        // with deltas against an empty cache.
+        // RTR client for RPKI ROA/ASPA sync. Serial + ROA set both
+        // persist (kv "rtr:last_serial" + "{db}.roas" snapshot written
+        // every 10min), so restarts resume incrementally. A bare serial
+        // without the ROA set would yield deltas against an empty
+        // cache -- both halves are required.
         if let Some(addr_s) = self.cfg.rtr_addr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             match xbgpmon_enrich::parse_addr(addr_s) {
                 Ok(addr) => {
-                    let client = RtrClient::new(addr, Arc::clone(&self.roas));
+                    let store_get = Arc::clone(&self.store);
+                    let store_set = Arc::clone(&self.store);
+                    let client = RtrClient::new(addr, Arc::clone(&self.roas))
+                        .with_serial_persistence(
+                            Arc::new(move || {
+                                store_get
+                                    .kv_get("rtr:last_serial")
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|s| s.parse::<i64>().ok())
+                                    .unwrap_or(0)
+                            }),
+                            Arc::new(move |s: i64| {
+                                let _ = store_set.kv_set("rtr:last_serial", &s.to_string());
+                            }),
+                        );
                     handles.push(tokio::spawn(async move { client.run().await }));
                     info!("RTR client started for {addr_s}");
                 }

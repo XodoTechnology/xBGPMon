@@ -272,6 +272,116 @@ impl RoaSet {
         }
         *self = fresh;
     }
+
+    // ---------------- restart snapshot ----------------
+    //
+    // Compact binary dump of the live set + RTR session serial so a
+    // restart can resume with a Serial Query (deltas only) instead of
+    // a full ~1M-PDU table sync. Format:
+    //   magic "XBROA1" (6B) | version u16 | serial i64 | n_roas u32
+    //   per ROA: afi u8 | pfx_len u8 | max_len u8 | asn u32 |
+    //            start[16] | ta_len u8 | ta bytes
+    //   n_aspas u32 | per ASPA: customer u32 | n_prov u16 | prov u32..
+
+    /// Serialize live ROAs + ASPAs + serial. ~25 bytes per ROA.
+    pub fn export_snapshot(&self) -> Vec<u8> {
+        let live: Vec<&Roa> = self
+            .roas
+            .iter()
+            .filter(|r| !r.dead && r.pfx.is_some())
+            .collect();
+        let mut out = Vec::with_capacity(live.len() * 26 + self.aspas.len() * 16 + 32);
+        out.extend_from_slice(b"XBROA1");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&self.serial.to_be_bytes());
+        out.extend_from_slice(&(live.len() as u32).to_be_bytes());
+        for r in live {
+            let p = r.pfx.unwrap();
+            out.push(r.afi);
+            out.push(p.len);
+            out.push(r.max_len);
+            out.extend_from_slice(&r.asn.to_be_bytes());
+            out.extend_from_slice(&p.start);
+            let ta = r.ta.as_deref().unwrap_or("");
+            out.push(ta.len().min(255) as u8);
+            out.extend_from_slice(&ta.as_bytes()[..ta.len().min(255)]);
+        }
+        out.extend_from_slice(&(self.aspas.len() as u32).to_be_bytes());
+        for a in self.aspas.values() {
+            out.extend_from_slice(&a.customer.to_be_bytes());
+            out.extend_from_slice(&(a.providers.len().min(u16::MAX as usize) as u16).to_be_bytes());
+            for pr in a.providers.iter().take(u16::MAX as usize) {
+                out.extend_from_slice(&pr.to_be_bytes());
+            }
+        }
+        out
+    }
+
+    /// Parse a snapshot produced by `export_snapshot`. Returns None on
+    /// any truncation/corruption (caller falls back to full sync).
+    /// Tries/index are rebuilt via `add_roa`.
+    pub fn import_snapshot(data: &[u8]) -> Option<Self> {
+        fn take<'a>(d: &'a [u8], o: &mut usize, n: usize) -> Option<&'a [u8]> {
+            if *o + n > d.len() {
+                return None;
+            }
+            let s = &d[*o..*o + n];
+            *o += n;
+            Some(s)
+        }
+        if data.len() < 8 || &data[..6] != b"XBROA1" {
+            return None;
+        }
+        if u16::from_be_bytes(data[6..8].try_into().ok()?) != 1 {
+            return None;
+        }
+        let mut o = 8usize;
+        let serial = i64::from_be_bytes(take(data, &mut o, 8)?.try_into().ok()?);
+        let n_roas = u32::from_be_bytes(take(data, &mut o, 4)?.try_into().ok()?) as usize;
+        let mut set = RoaSet::new();
+        set.serial = serial;
+        set.synced_at = Some(chrono::Utc::now());
+        for _ in 0..n_roas {
+            let hdr = take(data, &mut o, 24)?;
+            let afi = hdr[0];
+            let len = hdr[1];
+            let max_len = hdr[2];
+            let asn = u32::from_be_bytes(hdr[3..7].try_into().ok()?);
+            let mut start = [0u8; 16];
+            start.copy_from_slice(&hdr[7..23]);
+            let ta_len = hdr[23] as usize;
+            let ta_bytes = take(data, &mut o, ta_len)?;
+            let ta = if ta_len > 0 {
+                Some(String::from_utf8_lossy(ta_bytes).into_owned())
+            } else {
+                None
+            };
+            set.add_roa(Roa {
+                afi,
+                prefix: pfx::text(&start, afi, len),
+                pfx: Some(Prefix { afi, len, start }),
+                max_len,
+                asn,
+                ta,
+                serial,
+                dead: false,
+            });
+        }
+        let n_aspas = u32::from_be_bytes(take(data, &mut o, 4)?.try_into().ok()?) as usize;
+        for _ in 0..n_aspas {
+            let cust = take(data, &mut o, 4)?;
+            let customer = u32::from_be_bytes(cust.try_into().ok()?);
+            let np = take(data, &mut o, 2)?;
+            let n_prov = u16::from_be_bytes(np.try_into().ok()?) as usize;
+            let mut providers = Vec::with_capacity(n_prov);
+            for _ in 0..n_prov {
+                let pb = take(data, &mut o, 4)?;
+                providers.push(u32::from_be_bytes(pb.try_into().ok()?));
+            }
+            set.add_aspa(customer, providers);
+        }
+        Some(set)
+    }
 }
 
 /// Parse an ROA from irrd3's `/api/rov` vrps entries or `/api/roas`
@@ -334,6 +444,35 @@ mod tests {
         assert_eq!(set.rov(&p16, 3356), Rov::Valid);
         let p17 = Prefix::parse("2.1.0.0/17").unwrap();
         assert_eq!(set.rov(&p17, 3356), Rov::Invalid);
+    }
+
+    #[test]
+    fn snapshot_roundtrip() {
+        let mut set = RoaSet::new();
+        set.serial = 424242;
+        set.add_roa(roa("1.1.1.0/24", 24, 13335));
+        set.add_roa(roa("2001:db8::/32", 48, 64496));
+        set.add_aspa(13335, vec![3356, 1299]);
+        set.add_roa(roa("9.9.9.0/24", 24, 19281));
+        set.remove_roa(&Prefix::parse("9.9.9.0/24").unwrap(), 19281);
+
+        let bytes = set.export_snapshot();
+        let loaded = RoaSet::import_snapshot(&bytes).expect("snapshot parses");
+        assert_eq!(loaded.serial, 424242);
+        assert_eq!(loaded.len(), 2);
+        let p = Prefix::parse("1.1.1.0/24").unwrap();
+        assert_eq!(loaded.rov(&p, 13335), Rov::Valid);
+        assert_eq!(loaded.rov(&p, 64496), Rov::Invalid);
+        let p6 = Prefix::parse("2001:db8:1::/48").unwrap();
+        assert_eq!(loaded.rov(&p6, 64496), Rov::Valid);
+        assert_eq!(loaded.aspa(13335).unwrap().providers, vec![3356, 1299]);
+
+        // corrupt/truncated input -> None, never panic
+        assert!(RoaSet::import_snapshot(&[]).is_none());
+        assert!(RoaSet::import_snapshot(&bytes[..20]).is_none());
+        let mut bad = bytes.clone();
+        bad[1] = b'Y';
+        assert!(RoaSet::import_snapshot(&bad).is_none());
     }
 
     #[test]

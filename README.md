@@ -58,7 +58,12 @@ single-binary HTTP+WebSocket API.
   open, writes authenticated; first-run bootstrap endpoint.
 - **IRRd3 integration**: `/api/rov`, `/api/route`, `/api/whois`,
   `/api/bgp/*`, `/api/roas`, `/api/trust`, `/api/member-of`,
-  `/api/set-expansion` proxied through the API for the UI.
+  `/api/set-expansion`, `/api/events` proxied through the API for the
+  UI and the IRR journal watcher.
+- **RPKI persistence**: the ROA/ASPA set snapshots to
+  `{database}.roas` every `roa_snapshot_secs` (default 600) together
+  with the RTR session serial, so restarts resume with an incremental
+  Serial Query instead of a full table sync.
 
 ## Quick start
 

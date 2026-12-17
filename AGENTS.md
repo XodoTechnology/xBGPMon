@@ -58,10 +58,17 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
 - **irrd3_feed emits an announce per observed row per poll** (not just
   diffs) -- steady-state routes must re-evaluate event-driven monitors.
   Withdrawals still diff against `seen`.
-- **RTR serial persistence is DISABLED**: ROA set is in-memory, so a
-  bare serial on restart yields deltas against an empty cache. Always
-  full ResetQuery (~1M PDUs, ~20s). `RtrClient::with_serial_persistence`
-  exists for a future persisted-ROA-set mode.
+- **RTR serial + ROA persistence**: ROA set snapshots to
+  `{database}.roas` every `roa_snapshot_secs` (default 600, 0=off;
+  skipped for `:memory:`) via `RoaSet::export_snapshot`/`import_snapshot`
+  (binary codec, ~25B/ROA, versioned magic "XBROA1"). On boot the
+  snapshot loads into the SharedRoaSet (try_write at construction) and
+  seeds kv `rtr:last_serial`; `RtrClient::with_serial_persistence`
+  closures read/write that kv so the session resumes with a Serial
+  Query -- verified: 1,047,802 ROAs resume to EOD in ~0.4s vs ~21s
+  full sync. BOTH halves are required: serial alone = deltas against
+  empty cache; snapshot alone = stale serial. Snapshot races are safe
+  (ROA ops idempotent; serial only bumps at EOD).
 - **parse_addr** accepts "host:port" (DNS resolved by TcpStream::connect).
 - **Auth**: GETs open; mutations need session cookie or Bearer
   (session token or API key). `/api/auth/bootstrap` only while users

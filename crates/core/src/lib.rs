@@ -406,6 +406,9 @@ pub struct Config {
     /// How often (seconds) the IRR journal watcher polls /api/events
     /// for route-object changes under `irr` watches.
     pub irr_poll_secs: u64,
+    /// How often (seconds) the ROA set + RTR serial is snapshotted to
+    /// "{database}.roas" for restart continuity (0 disables).
+    pub roa_snapshot_secs: u64,
     /// Notification repeat interval for unresolved alerts (seconds).
     pub notify_interval_secs: i64,
     /// Fade-off: minimum seconds between repeats of the same dedup key.
@@ -430,6 +433,7 @@ impl Default for Config {
             default_group: "default".into(),
             irr_refresh_secs: 900,
             irr_poll_secs: 60,
+            roa_snapshot_secs: 600,
             notify_interval_secs: 86400,
             fadeoff_secs: 360,
             sources: vec![SourceConfig {
