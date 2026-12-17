@@ -42,6 +42,54 @@ pub async fn sources(State(s): State<AppState>) -> Json<Vec<SourceStatus>> {
     Json(s.engine.stats().await.sources)
 }
 
+/// GET /metrics -- Prometheus text exposition of engine stats.
+pub async fn metrics(State(s): State<AppState>) -> Response {
+    let st = s.engine.stats().await;
+    let mut o = String::with_capacity(2048);
+    o.push_str("# HELP xbgpmon_updates_per_sec BGP updates per second (all sources)\n");
+    o.push_str("# TYPE xbgpmon_updates_per_sec gauge\n");
+    o.push_str(&format!("xbgpmon_updates_per_sec {:.3}\n", st.updates_per_sec));
+    o.push_str("# HELP xbgpmon_announces_per_sec Announcements per second\n");
+    o.push_str("# TYPE xbgpmon_announces_per_sec gauge\n");
+    o.push_str(&format!("xbgpmon_announces_per_sec {:.3}\n", st.announces_per_sec));
+    o.push_str("# HELP xbgpmon_withdrawals_per_sec Withdrawals per second\n");
+    o.push_str("# TYPE xbgpmon_withdrawals_per_sec gauge\n");
+    o.push_str(&format!("xbgpmon_withdrawals_per_sec {:.3}\n", st.withdrawals_per_sec));
+    o.push_str("# HELP xbgpmon_prefixes_tracked Prefixes currently in the RIB\n");
+    o.push_str("# TYPE xbgpmon_prefixes_tracked gauge\n");
+    o.push_str(&format!("xbgpmon_prefixes_tracked {}\n", st.prefixes_tracked));
+    o.push_str("# HELP xbgpmon_watches Configured watches\n");
+    o.push_str("# TYPE xbgpmon_watches gauge\n");
+    o.push_str(&format!("xbgpmon_watches {}\n", st.watches));
+    o.push_str("# HELP xbgpmon_alerts Alerts by state\n");
+    o.push_str("# TYPE xbgpmon_alerts gauge\n");
+    o.push_str(&format!("xbgpmon_alerts{{state=\"open\"}} {}\n", st.alerts_open));
+    o.push_str(&format!("xbgpmon_alerts{{state=\"total\"}} {}\n", st.alerts_total));
+    o.push_str("# HELP xbgpmon_uptime_seconds Process uptime\n");
+    o.push_str("# TYPE xbgpmon_uptime_seconds gauge\n");
+    o.push_str(&format!("xbgpmon_uptime_seconds {}\n", st.uptime_secs));
+    o.push_str("# HELP xbgpmon_source_connected Source connection state (1=connected)\n");
+    o.push_str("# TYPE xbgpmon_source_connected gauge\n");
+    o.push_str("# HELP xbgpmon_source_updates_total Updates received per source\n");
+    o.push_str("# TYPE xbgpmon_source_updates_total counter\n");
+    for src in &st.sources {
+        let name = src.name.replace('"', "");
+        o.push_str(&format!(
+            "xbgpmon_source_connected{{name=\"{}\",kind=\"{}\"}} {}\n",
+            name, src.kind, src.connected as u8
+        ));
+        o.push_str(&format!(
+            "xbgpmon_source_updates_total{{name=\"{}\"}} {}\n",
+            name, src.updates
+        ));
+    }
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        o,
+    )
+        .into_response()
+}
+
 // ---------- watches ----------
 
 #[derive(Deserialize)]
@@ -204,6 +252,112 @@ pub async fn delete_monitor(State(s): State<AppState>, Path(id): Path<i64>) -> R
     }
 }
 
+// ---------- notifiers ----------
+
+#[derive(Deserialize)]
+pub struct NotifierBody {
+    pub name: String,
+    pub url: String,
+    pub secret: Option<String>,
+    pub format: Option<String>,
+    pub min_severity: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+fn notifier_from_body(id: i64, created_at: String, name: String, b: NotifierBody) -> Result<Notifier, String> {
+    if !b.url.starts_with("http://") && !b.url.starts_with("https://") {
+        return Err("url must be http(s)".into());
+    }
+    let format = b.format.unwrap_or_else(|| "json".into());
+    if !matches!(format.as_str(), "json" | "slack" | "discord" | "text") {
+        return Err("format must be json|slack|discord|text".into());
+    }
+    let min_severity = match b.min_severity.as_deref() {
+        Some(s) => Severity::parse(s).ok_or_else(|| format!("bad min_severity '{s}'"))?,
+        None => Severity::Info,
+    };
+    Ok(Notifier {
+        id,
+        name,
+        url: b.url,
+        secret: b.secret.filter(|s| !s.is_empty()),
+        format,
+        min_severity,
+        enabled: b.enabled.unwrap_or(true),
+        created_at,
+    })
+}
+
+pub async fn list_notifiers(State(s): State<AppState>) -> Response {
+    match s.store.list_notifiers() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn create_notifier(
+    State(s): State<AppState>,
+    Json(b): Json<NotifierBody>,
+) -> Response {
+    let n = match notifier_from_body(0, String::new(), b.name.clone(), b) {
+        Ok(n) => n,
+        Err(m) => return bad_request(&m),
+    };
+    let mut n = n;
+    match s.store.upsert_notifier(&mut n) {
+        Ok(id) => {
+            let _ = s.engine.reload_notifiers().await;
+            n.id = id;
+            (StatusCode::CREATED, Json(n)).into_response()
+        }
+        Err(e) => err(e),
+    }
+}
+
+pub async fn get_notifier(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
+    match s.store.get_notifier(id) {
+        Ok(Some(n)) => Json(n).into_response(),
+        Ok(None) => not_found("notifier"),
+        Err(e) => err(e),
+    }
+}
+
+pub async fn update_notifier(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Json(b): Json<NotifierBody>,
+) -> Response {
+    // name is the upsert key and immutable via PUT (delete+create to rename)
+    let existing = match s.store.get_notifier(id) {
+        Ok(Some(n)) => n,
+        Ok(None) => return not_found("notifier"),
+        Err(e) => return err(e),
+    };
+    let n = match notifier_from_body(id, existing.created_at, existing.name, b) {
+        Ok(n) => n,
+        Err(m) => return bad_request(&m),
+    };
+    let mut n = n;
+    match s.store.upsert_notifier(&mut n) {
+        Ok(_) => {
+            let _ = s.engine.reload_notifiers().await;
+            Json(n).into_response()
+        }
+        Err(e) => err(e),
+    }
+}
+
+pub async fn delete_notifier(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
+    match s.store.delete_notifier(id) {
+        Ok(true) => {
+            let _ = s.engine.reload_notifiers().await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => not_found("notifier"),
+        Err(e) => err(e),
+    }
+}
+
 // ---------- alerts ----------
 
 #[derive(Deserialize)]
@@ -266,7 +420,13 @@ pub async fn set_alert_state(
         other => return bad_request(&format!("bad state '{other}'")),
     };
     match s.store.set_alert_state(id, state, b.actor.as_deref(), b.silenced_until.as_deref()) {
-        Ok(Some(a)) => Json(a).into_response(),
+        Ok(Some(a)) => {
+            if state == AlertState::Resolved {
+                s.engine
+                    .notify_alert(&a, xbgpmon_engine::notify::NotifyEvent::Resolved);
+            }
+            Json(a).into_response()
+        }
         Ok(None) => not_found("alert"),
         Err(e) => err(e),
     }
@@ -275,7 +435,11 @@ pub async fn set_alert_state(
 pub async fn delete_alert(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
     // treat delete as resolve (keeps history semantics clean)
     match s.store.set_alert_state(id, AlertState::Resolved, None, None) {
-        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Some(a)) => {
+            s.engine
+                .notify_alert(&a, xbgpmon_engine::notify::NotifyEvent::Resolved);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(None) => not_found("alert"),
         Err(e) => err(e),
     }

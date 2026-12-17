@@ -254,6 +254,28 @@ impl Severity {
             Severity::Critical => "critical",
         }
     }
+
+    /// Ordering rank for threshold comparisons (higher = more severe).
+    pub fn rank(&self) -> u8 {
+        match self {
+            Severity::Info => 0,
+            Severity::Low => 1,
+            Severity::Medium => 2,
+            Severity::High => 3,
+            Severity::Critical => 4,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "info" => Severity::Info,
+            "low" => Severity::Low,
+            "medium" => Severity::Medium,
+            "high" => Severity::High,
+            "critical" => Severity::Critical,
+            _ => return None,
+        })
+    }
 }
 
 /// Alert lifecycle state.
@@ -326,6 +348,25 @@ pub struct SourceStatus {
     /// Updates received since connect.
     pub updates: u64,
     pub last_update_at: Option<String>,
+}
+
+/// An outbound notification endpoint (webhook). `format` selects the
+/// payload shape: "json" (raw alert envelope), "slack" ({"text":...}),
+/// "discord" ({"content":...}), or "text" (plain summary body).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Notifier {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    /// Optional HMAC secret: sends X-Xbgpmon-Signature: sha256=<hmac>
+    /// over "<unix_ts>.<body>" plus X-Xbgpmon-Timestamp.
+    pub secret: Option<String>,
+    /// json | slack | discord | text
+    pub format: String,
+    /// Minimum severity that triggers this notifier.
+    pub min_severity: Severity,
+    pub enabled: bool,
+    pub created_at: String,
 }
 
 /// Global runtime configuration (file + env overrides).

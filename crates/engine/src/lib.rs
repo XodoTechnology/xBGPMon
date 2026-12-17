@@ -6,6 +6,7 @@
 //! alert re-notification).
 
 pub mod monitors;
+pub mod notify;
 pub mod rib;
 pub mod trie;
 
@@ -91,6 +92,8 @@ struct Inner {
     last_roa_sig: DashMap<i64, String>,
     broadcast: broadcast::Sender<LiveEvent>,
     prefix_tx: watch::Sender<Arc<Vec<String>>>,
+    /// Outbound webhook notifier hub (list reloaded periodically).
+    notifiers: notify::NotifierHub,
     started: Instant,
     started_at: String,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -156,6 +159,7 @@ impl Engine {
             last_roa_sig: DashMap::new(),
             broadcast,
             prefix_tx,
+            notifiers: notify::NotifierHub::new(),
             started: Instant::now(),
             started_at: chrono::Utc::now().to_rfc3339(),
             tasks: Mutex::new(Vec::new()),
@@ -171,6 +175,18 @@ impl Engine {
                 let st = Arc::clone(&inner);
                 tokio::spawn(async move {
                     *st.state.params.write().await = params;
+                });
+            }
+        }
+
+        // initial notifier list (same try_write dance)
+        let notifier_list = inner.store.list_notifiers().unwrap_or_default();
+        match inner.notifiers.list.try_write() {
+            Ok(mut g) => *g = notifier_list,
+            Err(_) => {
+                let hub = inner.notifiers.clone();
+                tokio::spawn(async move {
+                    hub.reload(notifier_list).await;
                 });
             }
         }
@@ -259,12 +275,14 @@ impl Engine {
             }
         }
         if let Ok(ids) = self.inner.store.resolve_alerts_for_watch(id) {
+            let ids2 = ids.clone();
             for aid in ids {
                 let _ = self
                     .inner
                     .broadcast
                     .send(LiveEvent::AlertUpdate { id: aid, state: AlertState::Resolved });
             }
+            self.dispatch_resolved(ids2).await;
         }
         self.publish_prefixes();
         Ok(true)
@@ -335,7 +353,7 @@ impl Engine {
         if a.group.is_none() {
             a.group = Some(self.inner.cfg.default_group.clone());
         }
-        let (stored, _bumped) = match self.inner.store.raise_alert(&a) {
+        let (stored, bumped) = match self.inner.store.raise_alert(&a) {
             Ok(x) => x,
             Err(e) => {
                 warn!("alert persist failed: {e}");
@@ -359,7 +377,36 @@ impl Engine {
         if suppressed {
             return;
         }
-        let _ = self.inner.broadcast.send(LiveEvent::Alert(Box::new(a)));
+        let _ = self.inner.broadcast.send(LiveEvent::Alert(Box::new(a.clone())));
+        self.inner.notifiers.dispatch(
+            &a,
+            if bumped {
+                notify::NotifyEvent::Renotify
+            } else {
+                notify::NotifyEvent::Open
+            },
+        );
+    }
+
+    /// Dispatch a Resolved notification for each transitioned alert id.
+    async fn dispatch_resolved(&self, ids: Vec<i64>) {
+        for id in ids {
+            if let Ok(Some(a)) = self.inner.store.get_alert(id) {
+                self.inner.notifiers.dispatch(&a, notify::NotifyEvent::Resolved);
+            }
+        }
+    }
+
+    /// Public dispatch hook for API-side state changes (manual resolve).
+    pub fn notify_alert(&self, alert: &Alert, ev: notify::NotifyEvent) {
+        self.inner.notifiers.dispatch(alert, ev);
+    }
+
+    /// Reload notifier definitions from the store (API CRUD + ticker).
+    pub async fn reload_notifiers(&self) -> anyhow::Result<()> {
+        let list = self.inner.store.list_notifiers()?;
+        self.inner.notifiers.reload(list).await;
+        Ok(())
     }
 
     async fn resolve_keys(&self, keys: Vec<String>) {
@@ -368,12 +415,14 @@ impl Engine {
         }
         match self.inner.store.resolve_alerts_by_keys(&keys) {
             Ok(ids) => {
+                let ids2 = ids.clone();
                 for id in ids {
                     let _ = self.inner.broadcast.send(LiveEvent::AlertUpdate {
                         id,
                         state: AlertState::Resolved,
                     });
                 }
+                self.dispatch_resolved(ids2).await;
             }
             Err(e) => warn!("resolve failed: {e}"),
         }
@@ -516,6 +565,7 @@ impl Engine {
         };
         for a in open {
             if a.last_seen < cutoff_s {
+                self.inner.notifiers.dispatch(&a, notify::NotifyEvent::Renotify);
                 let _ = self.inner.broadcast.send(LiveEvent::Alert(Box::new(a)));
             }
         }
@@ -569,6 +619,7 @@ impl Inner {
                 let mut last_resolve = Instant::now() - Duration::from_secs(3600);
                 let mut last_roa = Instant::now() - Duration::from_secs(3600);
                 let mut last_notify = Instant::now() - Duration::from_secs(3600);
+                let mut last_notifiers = Instant::now() - Duration::from_secs(120);
                 let mut stat_ticks = 0u64;
                 loop {
                     tick.tick().await;
@@ -606,6 +657,12 @@ impl Inner {
                     if last_notify.elapsed() >= Duration::from_secs(300) {
                         last_notify = Instant::now();
                         Engine { inner: Arc::clone(&inner) }.notify_sweep().await;
+                    }
+                    if last_notifiers.elapsed() >= Duration::from_secs(60) {
+                        last_notifiers = Instant::now();
+                        let _ = Engine { inner: Arc::clone(&inner) }
+                            .reload_notifiers()
+                            .await;
                     }
                 }
             }));

@@ -31,6 +31,13 @@ single-binary HTTP+WebSocket API.
     prefixes with no covering IRR route object (`/api/route`)
 - **Alert pipeline**: dedup keys, severity, ack/silence/resolve,
   fade-off, periodic re-notification, WebSocket push, SQLite history.
+- **Notifications**: outbound webhooks (`/api/notifiers` CRUD, UI in
+  Settings) fired on alert open / re-notify / resolve. Payload formats:
+  `json` (full envelope), `slack`, `discord`, `text`; optional
+  `min_severity` floor and HMAC-SHA256 body signing
+  (`X-Xbgpmon-Signature`/`X-Xbgpmon-Timestamp`, irrdb3-style).
+- **Metrics**: `GET /api/metrics` Prometheus text exposition
+  (rates, tracked prefixes, watches, alerts, per-source status).
 - **Web dashboard**: overview stats, watch CRUD, alert feed with
   filters, monitor management, prefix/ASN lookup, IRR enrichment
   panels, theme editor, per-user widget layouts (REST + WS, no build

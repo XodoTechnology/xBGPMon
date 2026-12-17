@@ -309,9 +309,18 @@ pages.alerts = async (main) => {
         <td style="white-space:nowrap">
           ${a.state === "open" ? `<button class="ghost small" data-ack="${a.id}">ack</button>` : ""}
           ${a.state !== "resolved" ? `<button class="ghost small" data-res="${a.id}">resolve</button>` : ""}
+          ${a.state !== "resolved" && a.state !== "silenced" ? `<button class="ghost small" data-sil="${a.id}">silence 1h</button>` : ""}
         </td></tr>`).join("");
     $$("#a-table [data-ack]").forEach((b) => (b.onclick = () => setAlert(b.dataset.ack, "acked")));
     $$("#a-table [data-res]").forEach((b) => (b.onclick = () => setAlert(b.dataset.res, "resolved")));
+    $$("#a-table [data-sil]").forEach((b) => (b.onclick = async () => {
+      const until = new Date(Date.now() + 3600e3).toISOString();
+      try {
+        await api(`/alerts/${b.dataset.sil}/state`, { method: "POST",
+          body: { state: "silenced", silenced_until: until } });
+        toast("alert silenced 1h"); route();
+      } catch (e) { toast(e.message, true); }
+    }));
   };
   $("#a-refresh").onclick = load;
   for (const id of ["a-state", "a-kind"]) $("#" + id).onchange = load;
@@ -438,10 +447,11 @@ pages.lookup = async (main) => {
 
 /* ---------- settings ---------- */
 pages.settings = async (main) => {
-  const [stats, keys, layouts] = await Promise.all([
+  const [stats, keys, layouts, notifiers] = await Promise.all([
     api("/stats").catch(() => null),
     state.user ? api("/keys").catch(() => ({ keys: [] })) : Promise.resolve({ keys: [] }),
     api("/layouts").catch(() => ({ layouts: [] })),
+    api("/notifiers").catch(() => []),
   ]);
   main.innerHTML = `
     <div class="grid cols-2">
@@ -467,6 +477,7 @@ pages.settings = async (main) => {
         <div style="margin-top:10px"><button class="ghost small" id="th-reset">Reset theme</button></div>
       </div>
       <div class="card"><h3>API keys</h3><div id="keys"></div></div>
+      <div class="card"><h3>Notifications</h3><div id="notifiers"></div></div>
       <div class="card"><h3>Saved layouts</h3><div id="layouts"></div></div>
     </div>`;
 
@@ -528,6 +539,63 @@ pages.settings = async (main) => {
       route();
     }));
   } else kEl.innerHTML = `<div class="sub">log in to manage keys</div>`;
+
+  // notifiers
+  const nEl = $("#notifiers");
+  const SEV = ["info", "low", "medium", "high", "critical"];
+  const list = Array.isArray(notifiers) ? notifiers : (notifiers.notifiers || []);
+  nEl.innerHTML = list.map((n) => `
+    <div class="feed-item" style="display:flex;justify-content:space-between;align-items:center">
+      <span><b>${esc(n.name)}</b> <span class="sub">${esc(n.format)} &ge; ${esc(n.min_severity)}${n.secret ? " +sig" : ""}</span><br>
+      <span class="mono sub">${esc(n.url)}</span></span>
+      <span>
+        <button class="ghost small" data-n tog="${n.id}" data-en="${n.enabled ? 0 : 1}">${n.enabled ? "disable" : "enable"}</button>
+        <button class="danger small" data-ndel="${n.id}">del</button>
+      </span></div>`).join("") || `<div class="sub">none configured</div>`;
+  if (state.user) {
+    nEl.innerHTML += `
+      <div style="margin-top:10px;border-top:1px solid var(--border,#333);padding-top:10px">
+        <div class="form-row">
+          <div><label>Name</label><input id="nn-name" placeholder="slack-main"></div>
+          <div><label>Webhook URL</label><input id="nn-url" placeholder="https://hooks.slack.com/..."></div>
+        </div>
+        <div class="form-row">
+          <div><label>Format</label><select id="nn-fmt">
+            <option value="json">json</option><option value="slack">slack</option>
+            <option value="discord">discord</option><option value="text">text</option></select></div>
+          <div><label>Min severity</label><select id="nn-sev">${SEV.map((s) => `<option${s === "info" ? " selected" : ""}>${s}</option>`).join("")}</select></div>
+          <div><label>Secret (optional)</label><input id="nn-secret" type="password" placeholder="hmac key"></div>
+        </div>
+        <div style="margin-top:8px"><button class="ghost small" id="nn-add">+ Add notifier</button></div>
+      </div>`;
+    $("#nn-add").onclick = async () => {
+      try {
+        await api("/notifiers", { method: "POST", body: {
+          name: $("#nn-name").value.trim(), url: $("#nn-url").value.trim(),
+          format: $("#nn-fmt").value, min_severity: $("#nn-sev").value,
+          secret: $("#nn-secret").value || null, enabled: true } });
+        toast("notifier added"); route();
+      } catch (e) { toast(e.message, true); }
+    };
+    $$("#notifiers [data-n]").forEach((b) => (b.onclick = async () => {
+      const id = b.dataset.n;
+      const cur = list.find((x) => String(x.id) === id);
+      if (!cur) return;
+      try {
+        await api(`/notifiers/${id}`, { method: "PUT", body: {
+          name: cur.name, url: cur.url, format: cur.format,
+          min_severity: cur.min_severity, secret: cur.secret,
+          enabled: b.dataset.en === "1" } });
+        route();
+      } catch (e) { toast(e.message, true); }
+    }));
+    $$("#notifiers [data-ndel]").forEach((b) => (b.onclick = async () => {
+      await api(`/notifiers/${b.dataset.ndel}`, { method: "DELETE" }).catch((e) => toast(e.message, true));
+      route();
+    }));
+  } else {
+    nEl.innerHTML += `<div class="sub" style="margin-top:8px">log in to manage notifiers</div>`;
+  }
 
   // layouts
   const lEl = $("#layouts");

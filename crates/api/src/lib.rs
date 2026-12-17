@@ -31,6 +31,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(handlers::health))
         .route("/stats", get(handlers::stats))
         .route("/sources", get(handlers::sources))
+        .route("/metrics", get(handlers::metrics))
         // watches CRUD
         .route("/watches", get(handlers::list_watches).post(handlers::create_watch))
         .route(
@@ -49,6 +50,17 @@ pub fn router(state: AppState) -> Router {
             get(handlers::get_monitor)
                 .put(handlers::update_monitor)
                 .delete(handlers::delete_monitor),
+        )
+        // notifiers CRUD
+        .route(
+            "/notifiers",
+            get(handlers::list_notifiers).post(handlers::create_notifier),
+        )
+        .route(
+            "/notifiers/{id}",
+            get(handlers::get_notifier)
+                .put(handlers::update_notifier)
+                .delete(handlers::delete_notifier),
         )
         // alerts
         .route("/alerts", get(handlers::list_alerts))

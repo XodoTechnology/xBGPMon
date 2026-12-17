@@ -1,0 +1,236 @@
+//! Outbound webhook notifications for alerts.
+//!
+//! Each enabled `Notifier` row gets an HTTP POST when an alert opens,
+//! re-notifies, or resolves (subject to its `min_severity` floor).
+//! Payload formats: `json` (full envelope), `slack`/`discord`
+//! (chat-webhook compatible), `text` (plain summary). When `secret`
+//! is set the body is signed: `X-Xbgpmon-Signature: sha256=<hmac>`
+//! over "<unix_ts>.<body>" with `X-Xbgpmon-Timestamp` (irrdb3-style).
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use xbgpmon_core::{Alert, Notifier};
+
+/// What happened to the alert -- drives `event` in json payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyEvent {
+    Open,
+    Renotify,
+    Resolved,
+}
+
+impl NotifyEvent {
+    fn as_str(&self) -> &'static str {
+        match self {
+            NotifyEvent::Open => "alert.open",
+            NotifyEvent::Renotify => "alert.renotify",
+            NotifyEvent::Resolved => "alert.resolved",
+        }
+    }
+}
+
+/// Loaded notifier set + shared HTTP client. Cheap to clone the
+/// client; the notifier list itself is swapped atomically by the
+/// engine's reload tick.
+#[derive(Clone)]
+pub struct NotifierHub {
+    pub client: reqwest::Client,
+    pub list: std::sync::Arc<tokio::sync::RwLock<Vec<Notifier>>>,
+}
+
+impl NotifierHub {
+    pub fn new() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .user_agent(concat!("xbgpmon/", env!("CARGO_PKG_VERSION")))
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            list: std::sync::Arc::new(tokio::sync::RwLock::new(Vec::new())),
+        }
+    }
+
+    /// Fire-and-forget dispatch to every matching notifier. Never
+    /// blocks the caller: each POST runs on its own task.
+    pub fn dispatch(&self, alert: &Alert, ev: NotifyEvent) {
+        let client = self.client.clone();
+        let list = self.list.clone();
+        let alert = alert.clone();
+        tokio::spawn(async move {
+            let notifiers = list.read().await.clone();
+            for n in notifiers.into_iter().filter(|n| {
+                n.enabled && alert.severity.rank() >= n.min_severity.rank()
+            }) {
+                let client = client.clone();
+                let alert = alert.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = post(&client, &n, &alert, ev).await {
+                        tracing::warn!("notifier '{}': {e:#}", n.name);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Replace the active notifier list (engine reload tick).
+    pub async fn reload(&self, list: Vec<Notifier>) {
+        *self.list.write().await = list;
+    }
+}
+
+async fn post(
+    client: &reqwest::Client,
+    n: &Notifier,
+    alert: &Alert,
+    ev: NotifyEvent,
+) -> anyhow::Result<()> {
+    let (body, content_type) = payload(n, alert, ev)?;
+    let mut req = client
+        .post(&n.url)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body.clone());
+    if let Some(secret) = n.secret.as_deref().filter(|s| !s.is_empty()) {
+        let ts = chrono::Utc::now().timestamp().to_string();
+        let sig = sign(secret, &format!("{ts}.{body}"));
+        req = req
+            .header("X-Xbgpmon-Timestamp", ts)
+            .header("X-Xbgpmon-Signature", format!("sha256={sig}"));
+    }
+    let resp = req.send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("HTTP {}", resp.status());
+    }
+    Ok(())
+}
+
+fn payload(
+    n: &Notifier,
+    alert: &Alert,
+    ev: NotifyEvent,
+) -> anyhow::Result<(String, &'static str)> {
+    let text = summary_line(alert, ev);
+    Ok(match n.format.as_str() {
+        "slack" => (
+            serde_json::json!({ "text": text }).to_string(),
+            "application/json",
+        ),
+        "discord" => (
+            serde_json::json!({ "content": text }).to_string(),
+            "application/json",
+        ),
+        "text" => (format!("{text}\n"), "text/plain"),
+        _ => (
+            serde_json::json!({
+                "event": ev.as_str(),
+                "alert": alert,
+            })
+            .to_string(),
+            "application/json",
+        ),
+    })
+}
+
+fn summary_line(alert: &Alert, ev: NotifyEvent) -> String {
+    let state = match ev {
+        NotifyEvent::Resolved => "resolved".to_string(),
+        _ => format!("{:?}", alert.state).to_lowercase(),
+    };
+    let where_ = alert
+        .prefix
+        .as_deref()
+        .map(|p| format!(" {p}"))
+        .unwrap_or_default();
+    let asn = alert
+        .asn
+        .map(|a| format!(" AS{a}"))
+        .unwrap_or_default();
+    format!(
+        "[xbgpmon] {} {} {}{}{}: {}",
+        alert.severity.as_str().to_uppercase(),
+        alert.kind,
+        state,
+        where_,
+        asn,
+        alert.summary
+    )
+}
+
+fn sign(secret: &str, msg: &str) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac any key size");
+    mac.update(msg.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn alert() -> Alert {
+        Alert {
+            id: 7,
+            kind: "hijack".into(),
+            severity: xbgpmon_core::Severity::High,
+            state: xbgpmon_core::AlertState::Open,
+            watch_id: Some(1),
+            prefix: Some("1.1.1.0/24".into()),
+            asn: Some(13335),
+            summary: "unexpected origin".into(),
+            detail: json!({}),
+            group: Some("default".into()),
+            dedup_key: "hijack:1".into(),
+            first_seen: "2026-01-01T00:00:00Z".into(),
+            last_seen: "2026-01-01T00:00:00Z".into(),
+            count: 1,
+            acked_by: None,
+            acked_at: None,
+            silenced_until: None,
+        }
+    }
+
+    fn notifier(fmt: &str) -> Notifier {
+        Notifier {
+            id: 1,
+            name: "t".into(),
+            url: "http://127.0.0.1:9/".into(),
+            secret: None,
+            format: fmt.into(),
+            min_severity: xbgpmon_core::Severity::Info,
+            enabled: true,
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn payload_formats() {
+        let a = alert();
+        let (body, ct) = payload(&notifier("json"), &a, NotifyEvent::Open).unwrap();
+        assert_eq!(ct, "application/json");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["event"], "alert.open");
+        assert_eq!(v["alert"]["kind"], "hijack");
+
+        let (body, _) = payload(&notifier("slack"), &a, NotifyEvent::Open).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v["text"].as_str().unwrap().contains("1.1.1.0/24"));
+
+        let (body, _) = payload(&notifier("discord"), &a, NotifyEvent::Resolved).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v["content"].as_str().unwrap().contains("resolved"));
+
+        let (body, ct) = payload(&notifier("text"), &a, NotifyEvent::Renotify).unwrap();
+        assert_eq!(ct, "text/plain");
+        assert!(body.contains("HIGH"));
+    }
+
+    #[test]
+    fn hmac_sign() {
+        // RFC 4231-ish sanity: deterministic + correct length
+        let s1 = sign("secret", "1700000000.{}");
+        let s2 = sign("secret", "1700000000.{}");
+        assert_eq!(s1, s2);
+        assert_eq!(s1.len(), 64);
+        assert_ne!(s1, sign("other", "1700000000.{}"));
+    }
+}

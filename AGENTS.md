@@ -66,6 +66,15 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
 - **Auth**: GETs open; mutations need session cookie or Bearer
   (session token or API key). `/api/auth/bootstrap` only while users
   table empty; `bootstrap_admin_token` config optionally gates it.
+- **Notifiers**: `notifiers` table + `/api/notifiers` CRUD; engine
+  `notify::NotifierHub` dispatches alert.open/renotify/resolved on a
+  spawned task (never blocks alert path). Formats json|slack|discord|
+  text; HMAC `X-Xbgpmon-Signature: sha256=<hmac("<ts>.<body>")>` when
+  secret set (hyper lowercases header names on the wire). List reloads
+  at boot, on CRUD via `engine.reload_notifiers()`, and every 60s.
+  Manual API resolves dispatch via `engine.notify_alert`.
+- **`/api/metrics`**: Prometheus text (public GET). `/api/rib/prefixes`
+  lists tracked RIB prefixes.
 - **Peer-count semantics**: RIB peers are (source,collector,peer)
   identities; irrd3_feed contributes one pseudo-peer per RIS collector
   (~3-20), RIS Live hundreds of real peers. Set

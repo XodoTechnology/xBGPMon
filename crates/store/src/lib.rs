@@ -117,6 +117,17 @@ CREATE TABLE IF NOT EXISTS kv (
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS notifiers (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL UNIQUE,
+    url           TEXT NOT NULL,
+    secret        TEXT,
+    fmt           TEXT NOT NULL DEFAULT 'json',
+    min_severity  TEXT NOT NULL DEFAULT 'info',
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL
+);
 "#;
 
 impl Store {
@@ -276,6 +287,74 @@ impl Store {
     pub fn delete_monitor(&self, id: i64) -> Result<bool> {
         let c = self.lock();
         Ok(c.execute("DELETE FROM monitors WHERE id=?1", params![id])? > 0)
+    }
+
+    // ---------- notifiers ----------
+
+    pub fn list_notifiers(&self) -> Result<Vec<Notifier>> {
+        let c = self.lock();
+        let mut st = c.prepare("SELECT * FROM notifiers ORDER BY name")?;
+        let rows = st.query_map([], notifier_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_notifier(&self, id: i64) -> Result<Option<Notifier>> {
+        let c = self.lock();
+        c.query_row(
+            "SELECT * FROM notifiers WHERE id=?1",
+            params![id],
+            notifier_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_notifier(&self, n: &mut Notifier) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        let c = self.lock();
+        let existing: Option<i64> = c
+            .query_row(
+                "SELECT id FROM notifiers WHERE name=?1",
+                params![n.name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = existing {
+            c.execute(
+                "UPDATE notifiers SET url=?2,secret=?3,fmt=?4,min_severity=?5,enabled=?6 WHERE id=?1",
+                params![
+                    id,
+                    n.url,
+                    n.secret,
+                    n.format,
+                    n.min_severity.as_str(),
+                    n.enabled as i64
+                ],
+            )?;
+            id
+        } else {
+            c.execute(
+                "INSERT INTO notifiers(name,url,secret,fmt,min_severity,enabled,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    n.name,
+                    n.url,
+                    n.secret,
+                    n.format,
+                    n.min_severity.as_str(),
+                    n.enabled as i64,
+                    now
+                ],
+            )?;
+            c.last_insert_rowid()
+        };
+        n.id = id;
+        n.created_at = now;
+        Ok(id)
+    }
+
+    pub fn delete_notifier(&self, id: i64) -> Result<bool> {
+        let c = self.lock();
+        Ok(c.execute("DELETE FROM notifiers WHERE id=?1", params![id])? > 0)
     }
 
     // ---------- alerts ----------
@@ -718,6 +797,22 @@ fn monitor_row(r: &Row) -> rusqlite::Result<MonitorInstance> {
         params: serde_json::from_str(&params_json).unwrap_or(Value::Null),
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
+    })
+}
+
+fn notifier_row(r: &Row) -> rusqlite::Result<Notifier> {
+    Ok(Notifier {
+        id: r.get("id")?,
+        name: r.get("name")?,
+        url: r.get("url")?,
+        secret: r.get("secret")?,
+        format: r.get("fmt")?,
+        min_severity: serde_json::from_value(Value::String(r.get::<_, String>(
+            "min_severity",
+        )?))
+        .unwrap_or(Severity::Info),
+        enabled: r.get::<_, i64>("enabled")? != 0,
+        created_at: r.get("created_at")?,
     })
 }
 
