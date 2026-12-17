@@ -30,6 +30,11 @@ single-binary HTTP+WebSocket API.
   - `moas` -- multiple origin ASNs for one prefix, each corroborated
     by `moas_min_peers` peers (default 2; set via a `moas` monitor
     instance's `threshold_min_peers`)
+  - `irr` -- IRR journal watch: alerts (kind `irr`, low severity) when
+    route/route6 objects under the watch are added, modified, or
+    deleted. Polled from the IRRd3 `/api/events` feed every
+    `irr_poll_secs` (default 60); the journal cursor persists across
+    restarts and matched alerts embed the before/after object text.
   - `misconfiguration` (asn monitor) -- monitored ASNs announcing
     prefixes with no covering IRR route object (`/api/route`)
 - **Alert pipeline**: dedup keys, severity, ack/silence/resolve,
@@ -102,6 +107,7 @@ See `xbgpmon.toml.example`. Key knobs:
 | monitorAS | `asn` monitor instance (`asns[]`) |
 | monitorPath / path-neighbors | `path_match` / `path_neighbors` watch flags |
 | monitorMOAS | `moas` watch flag |
+| -- (irrdb3 ObjWatch equivalent) | `irr` watch flag |
 | monitorRPIC/RPKI | `rpki` watch flag over live RTR ROA set |
 | monitorROAS | `roa` monitor instance (periodic ROA diff) |
 

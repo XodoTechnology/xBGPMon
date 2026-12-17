@@ -5,6 +5,7 @@
 //! connectors, and periodic sweeps (visibility, resolves, ROA diffs,
 //! alert re-notification).
 
+pub mod irrwatch;
 pub mod monitors;
 pub mod notify;
 pub mod rib;
@@ -797,6 +798,15 @@ impl Inner {
                         }
                     }
                 }
+            }));
+        }
+
+        // IRR journal watcher: route-object change alerts for `irr`
+        // watches. Cursor persists in kv so restarts resume cleanly.
+        {
+            let inner = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                irrwatch::run(inner).await;
             }));
         }
 

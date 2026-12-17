@@ -99,6 +99,19 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   have >= `moas_min_peers` peers (default 2, `moas` monitor instance
   `threshold_min_peers`). Dedup `moas:{wid}:{prefix}`, resolves when
   qualifying origins drop <2 or watch disables moas.
+- **IRR journal watcher** (`engine/src/irrwatch.rs`): polls
+  `{irrd3_url}/api/events?since_id=N&limit=500` every `irr_poll_secs`
+  (default 60). Cursor in kv `irrwatch:last_id`; first poll snaps to
+  `latest_id` (no history replay); when zero `irr` watches exist it
+  still advances the cursor via `limit=1` head fetches so enabling a
+  watch later sees only new events. Matches class route/route6,
+  pk format `<prefix>AS<asn>` (rsplit_once "AS"), watch trie covering.
+  Alerts kind=`irr` sev=low, dedup `irr:{wid}:{src}:{journal_id}`
+  (per-event, never auto-resolves -- event semantics like newprefix).
+  Detail fetches `/api/events/{id}` for before/after object text
+  (null-safe Option<String>: deletes have after=null). Caps:
+  MAX_EVENTS_PER_POLL=5000 (cursor only passes processed ids),
+  MAX_ALERTS_PER_POLL=200.
 - **newprefix/asn-monitor one-shot state is in-memory** -- re-fires
   after restart (by design for v1).
 - RIS Live practical sub cap ~10k prefixes (engine truncates feed).

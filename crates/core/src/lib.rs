@@ -204,6 +204,10 @@ pub struct WatchMonitors {
     /// MOAS: alert when a watched prefix shows >=2 qualifying origins.
     #[serde(default)]
     pub moas: bool,
+    /// IRR journal watch: alert on route/route6 object changes under
+    /// this watch (polled from the IRRd3 /api/events feed).
+    #[serde(default)]
+    pub irr: bool,
     /// Custom AS-path regex (monitorPath equivalent).
     pub path_match: Option<String>,
 }
@@ -217,6 +221,7 @@ impl Default for WatchMonitors {
             rpki: true,
             path_neighbors: false,
             moas: false,
+            irr: false,
             path_match: None,
         }
     }
@@ -398,6 +403,9 @@ pub struct Config {
     /// How often (seconds) watched prefixes' IRR covering sets are
     /// refreshed for the asn-monitor.
     pub irr_refresh_secs: u64,
+    /// How often (seconds) the IRR journal watcher polls /api/events
+    /// for route-object changes under `irr` watches.
+    pub irr_poll_secs: u64,
     /// Notification repeat interval for unresolved alerts (seconds).
     pub notify_interval_secs: i64,
     /// Fade-off: minimum seconds between repeats of the same dedup key.
@@ -421,6 +429,7 @@ impl Default for Config {
             bootstrap_admin_token: None,
             default_group: "default".into(),
             irr_refresh_secs: 900,
+            irr_poll_secs: 60,
             notify_interval_secs: 86400,
             fadeoff_secs: 360,
             sources: vec![SourceConfig {
