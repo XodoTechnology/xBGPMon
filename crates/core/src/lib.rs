@@ -402,8 +402,13 @@ pub struct Config {
     pub database: String,
     /// Public base URL of an IRRd3 instance (whois/API/RTR host).
     pub irrd3_url: String,
-    /// RTR endpoint host:port for ROA/ASPAs (None = use HTTP API only).
+    /// RTR endpoint host:port for ROA/ASPAs (None = use HTTP API
+    /// only). Combined with `rtr_addrs`; duplicates are ignored.
     pub rtr_addr: Option<String>,
+    /// Additional RTR endpoints host:port. Each runs its own client
+    /// against the shared ROA set; per-source session serials are
+    /// tracked separately for restart resume.
+    pub rtr_addrs: Vec<String>,
     /// Directory containing the built UI (index.html + assets).
     pub ui_dir: String,
     /// Static admin token used to bootstrap the first user when the
@@ -450,6 +455,7 @@ impl Default for Config {
             database: "xbgpmon.db".into(),
             irrd3_url: "https://irrd3.net".into(),
             rtr_addr: Some("irrd3.net:3323".into()),
+            rtr_addrs: Vec::new(),
             ui_dir: "ui".into(),
             bootstrap_admin_token: None,
             require_auth: false,

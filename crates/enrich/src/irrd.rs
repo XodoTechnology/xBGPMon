@@ -234,11 +234,12 @@ impl IrrdClient {
         Some(text)
     }
 
-    /// /api/member-of/{target} -- reverse set membership.
+    /// /api/member-of?target= -- reverse set membership. The public
+    /// API takes the target as a query param; the path form 404s.
     pub async fn member_of(&self, target: &str) -> Option<Value> {
         let key = format!("memberof:{}", target);
         self.get(
-            &format!("/api/member-of/{}", urlencoding(target)),
+            &format!("/api/member-of?target={}", urlencoding(target)),
             &key,
             Duration::from_secs(900),
         )

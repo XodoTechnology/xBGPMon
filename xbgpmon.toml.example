@@ -13,6 +13,10 @@ irrd3_url = "https://irrd3.net"
 # RFC 8210 RTR endpoint for live ROA/ASPA sync (empty string disables)
 rtr_addr = "irrd3.net:3323"
 
+# Additional RTR endpoints; each gets its own client + session serial
+# (per-source serials are tracked inside the ROA snapshot)
+# rtr_addrs = ["rpki.example.com:3323"]
+
 # Directory containing the built UI (index.html + assets)
 ui_dir = "ui"
 

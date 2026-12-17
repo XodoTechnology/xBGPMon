@@ -42,6 +42,9 @@ pub type SharedRoaSet = Arc<RwLock<RoaSet>>;
 pub struct RtrClient {
     addr: String,
     roas: SharedRoaSet,
+    /// Key under which this endpoint's session serial is tracked in
+    /// `RoaSet.serials` (defaults to `addr`).
+    serial_key: String,
     /// Persisted serial for restart continuity (kv store key).
     serial_kv: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     save_serial: Option<Arc<dyn Fn(i64) + Send + Sync>>,
@@ -49,7 +52,21 @@ pub struct RtrClient {
 
 impl RtrClient {
     pub fn new(addr: impl Into<String>, roas: SharedRoaSet) -> Self {
-        Self { addr: addr.into(), roas, serial_kv: None, save_serial: None }
+        let addr = addr.into();
+        Self {
+            serial_key: addr.clone(),
+            addr,
+            roas,
+            serial_kv: None,
+            save_serial: None,
+        }
+    }
+
+    /// Override the serial-map key (e.g. configured endpoint string
+    /// when `addr` is a resolved SocketAddr).
+    pub fn with_serial_key(mut self, key: impl Into<String>) -> Self {
+        self.serial_key = key.into();
+        self
     }
 
     pub fn with_serial_persistence(
@@ -188,7 +205,7 @@ impl RtrClient {
                     }
                     {
                         let mut set = self.roas.write().await;
-                        set.serial = serial as i64;
+                        set.set_serial_for(&self.serial_key, serial as i64);
                         set.synced_at = Some(chrono::Utc::now());
                         set.compact();
                     }

@@ -633,7 +633,7 @@ impl Engine {
             .filter(|a| {
                 matches!(
                     a.kind.as_str(),
-                    "hijack" | "rpki" | "path" | "moas" | "visibility" | "aspa" | "misconfiguration"
+                    "hijack" | "rpki" | "path" | "moas" | "visibility" | "aspa" | "misconfiguration" | "setmem"
                 )
             })
             .map(|a| (a.dedup_key.clone(), a.prefix.clone().unwrap_or_default()))
@@ -743,6 +743,23 @@ impl Engine {
         self.resolve_keys(resolve).await;
     }
 
+    /// Periodic IRR set-membership checks for "setmem" monitor
+    /// targets (ASNs via member-of, set names via expansion).
+    async fn setmem_sweep(&self) {
+        let (targets, interval) = {
+            let p = self.inner.state.params.read().await;
+            (p.setmem_targets.clone(), p.setmem_interval_secs as i64)
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let raise =
+            monitors::setmem_sweep(&self.inner.irrd, &self.inner.state, &targets, interval).await;
+        for a in raise {
+            self.raise(a).await;
+        }
+    }
+
     /// Per-prefix observed state for the UI detail view.
     pub async fn prefix_state(&self, prefix: &str) -> Option<serde_json::Value> {
         let p = Prefix::parse(prefix)?;
@@ -792,6 +809,7 @@ impl Inner {
                 let mut last_roa = Instant::now() - Duration::from_secs(3600);
                 let mut last_notify = Instant::now() - Duration::from_secs(3600);
                 let mut last_irr = Instant::now() - Duration::from_secs(3600);
+                let mut last_setmem = Instant::now() - Duration::from_secs(3600);
                 let mut last_notifiers = Instant::now() - Duration::from_secs(120);
                 let mut last_webhooks = Instant::now() - Duration::from_secs(3600);
                 let mut last_roa_snap = Instant::now() - Duration::from_secs(3600);
@@ -837,6 +855,16 @@ impl Inner {
                     if last_irr.elapsed() >= Duration::from_secs(60) {
                         last_irr = Instant::now();
                         Engine { inner: Arc::clone(&inner) }.irr_sweep().await;
+                    }
+                    let setmem_interval = inner
+                        .state
+                        .params
+                        .try_read()
+                        .map(|p| p.setmem_interval_secs)
+                        .unwrap_or(900);
+                    if last_setmem.elapsed() >= Duration::from_secs(setmem_interval) {
+                        last_setmem = Instant::now();
+                        Engine { inner: Arc::clone(&inner) }.setmem_sweep().await;
                     }
                     if last_notifiers.elapsed() >= Duration::from_secs(60) {
                         last_notifiers = Instant::now();
@@ -977,36 +1005,65 @@ impl Inner {
             }));
         }
 
-        // RTR client for RPKI ROA/ASPA sync. The resume serial comes
-        // from the ROA set itself (populated by the "{db}.roas"
-        // snapshot at boot, rewritten every roa_snapshot_secs), so a
-        // missing or corrupt snapshot yields serial 0 and a full
-        // resync -- a bare kv serial without the set would resume
-        // deltas against an empty table.
-        if let Some(addr_s) = self.cfg.rtr_addr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            match xbgpmon_enrich::parse_addr(addr_s) {
+        // RTR clients for RPKI ROA/ASPA sync (rtr_addr + rtr_addrs,
+        // deduped). Each source's resume serial lives in the ROA set
+        // itself under its configured endpoint key (populated by the
+        // "{db}.roas" snapshot at boot, rewritten every
+        // roa_snapshot_secs), so a missing or corrupt snapshot yields
+        // serial 0 and a full resync -- a bare kv serial without the
+        // set would resume deltas against an empty table.
+        let mut rtr_addrs: Vec<String> = Vec::new();
+        if let Some(a) = self.cfg.rtr_addr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            rtr_addrs.push(a.to_string());
+        }
+        for a in &self.cfg.rtr_addrs {
+            let a = a.trim();
+            if !a.is_empty() && !rtr_addrs.iter().any(|x| x == a) {
+                rtr_addrs.push(a.to_string());
+            }
+        }
+        for addr_s in rtr_addrs {
+            match xbgpmon_enrich::parse_addr(&addr_s) {
                 Ok(addr) => {
                     let roas_src = Arc::clone(&self.roas);
                     let store_set = Arc::clone(&self.store);
+                    let serial_key = addr_s.clone();
                     let client = RtrClient::new(addr, Arc::clone(&self.roas))
+                        .with_serial_key(serial_key.clone())
                         .with_serial_persistence(
-                            Arc::new(move || {
-                                // Only the RTR client writes the set,
-                                // and never between sessions, so this
-                                // try_read cannot contend in practice.
-                                roas_src
-                                    .try_read()
-                                    .map(|g| if g.len() > 0 { g.serial } else { 0 })
-                                    .unwrap_or(0)
-                            }),
-                            Arc::new(move |s: i64| {
-                                let _ = store_set.kv_set("rtr:last_serial", &s.to_string());
-                            }),
+                            {
+                                let key = serial_key.clone();
+                                Arc::new(move || {
+                                    // Only the RTR client writes the
+                                    // set, and never between sessions,
+                                    // so this try_read cannot contend
+                                    // in practice. len>0 keeps an
+                                    // empty/rejected set from
+                                    // resuming deltas it never loaded.
+                                    roas_src
+                                        .try_read()
+                                        .map(|g| {
+                                            if g.len() > 0 {
+                                                g.serial_for(&key)
+                                            } else {
+                                                0
+                                            }
+                                        })
+                                        .unwrap_or(0)
+                                })
+                            },
+                            {
+                                let key = serial_key.clone();
+                                Arc::new(move |s: i64| {
+                                    let _ = store_set
+                                        .kv_set(&format!("rtr:serial:{key}"), &s.to_string());
+                                })
+                            },
                         );
                     handles.push(tokio::spawn(async move { client.run().await }));
                     info!("RTR client started for {addr_s}");
                 }
-                Err(e) => warn!("bad rtr_addr {addr_s}: {e}"),
+                Err(e) => warn!("bad rtr addr {addr_s}: {e}"),
             }
         }
     }

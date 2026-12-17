@@ -138,8 +138,13 @@ pub struct RoaSet {
     /// (afi,start,len,asn) -> roas index, for withdraw lookups.
     index: BTreeMap<(u8, [u8; 16], u8, u32), u32>,
     aspas: BTreeMap<u32, Aspa>,
-    /// RTR session serial this snapshot corresponds to.
+    /// RTR session serial this snapshot corresponds to (legacy
+    /// single-source field; mirrors the most recent write).
     pub serial: i64,
+    /// Per-source RTR session serials keyed by configured endpoint
+    /// ("host:port"). Empty on single-source/v1 snapshots; readers
+    /// fall back to `serial` in that case.
+    pub serials: BTreeMap<String, i64>,
     /// Wall-clock of last successful sync.
     pub synced_at: Option<chrono::DateTime<chrono::Utc>>,
     dead_count: usize,
@@ -160,9 +165,31 @@ impl RoaSet {
             index: BTreeMap::new(),
             aspas: BTreeMap::new(),
             serial: 0,
+            serials: BTreeMap::new(),
             synced_at: None,
             dead_count: 0,
         }
+    }
+
+    /// Session serial for one RTR endpoint. Falls back to the legacy
+    /// `serial` field when no per-source map exists (v1 snapshots or
+    /// pre-multi-RTR state).
+    pub fn serial_for(&self, key: &str) -> i64 {
+        if let Some(s) = self.serials.get(key) {
+            return *s;
+        }
+        if self.serials.is_empty() {
+            self.serial
+        } else {
+            0
+        }
+    }
+
+    /// Record an EOD serial for one RTR endpoint. `serial` mirrors
+    /// the latest write so single-source readers keep working.
+    pub fn set_serial_for(&mut self, key: &str, s: i64) {
+        self.serials.insert(key.to_string(), s);
+        self.serial = s;
     }
 
     pub fn len(&self) -> usize {
@@ -265,6 +292,7 @@ impl RoaSet {
         }
         let mut fresh = RoaSet::new();
         fresh.serial = self.serial;
+        fresh.serials = self.serials.clone();
         fresh.synced_at = self.synced_at;
         fresh.aspas = std::mem::take(&mut self.aspas);
         for r in self.roas.drain(..).filter(|r| !r.dead) {
@@ -314,6 +342,16 @@ impl RoaSet {
             for pr in a.providers.iter().take(u16::MAX as usize) {
                 out.extend_from_slice(&pr.to_be_bytes());
             }
+        }
+        // Per-source RTR serials, appended after ASPAs. v1 readers
+        // stop after the ASPA block and ignore this trailer; the
+        // checksum still covers it.
+        out.extend_from_slice(&(self.serials.len() as u32).to_be_bytes());
+        for (key, s) in &self.serials {
+            let kb = key.as_bytes();
+            out.push(kb.len().min(255) as u8);
+            out.extend_from_slice(&kb[..kb.len().min(255)]);
+            out.extend_from_slice(&s.to_be_bytes());
         }
         let sum = snapshot_checksum(&out);
         out.extend_from_slice(&sum.to_be_bytes());
@@ -401,6 +439,22 @@ impl RoaSet {
                 providers.push(u32::from_be_bytes(pb.try_into().ok()?));
             }
             set.add_aspa(customer, providers);
+        }
+        // Optional per-source serial trailer (absent in v1 files).
+        // A truncated/malformed trailer just yields an empty map --
+        // serial_for then falls back to the header serial.
+        if o + 4 <= data.len() {
+            let n_ser = u32::from_be_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]) as usize;
+            o += 4;
+            for _ in 0..n_ser.min(64) {
+                let Some(&klen) = data.get(o) else { break };
+                o += 1;
+                let Some(kb) = take(data, &mut o, klen as usize) else { break };
+                let Some(sb) = take(data, &mut o, 8) else { break };
+                let key = String::from_utf8_lossy(kb).into_owned();
+                let s = i64::from_be_bytes(sb.try_into().ok()?);
+                set.serials.insert(key, s);
+            }
         }
         Some(set)
     }
@@ -508,6 +562,37 @@ mod tests {
         let mut bad = bytes.clone();
         bad[1] = b'Y';
         assert!(RoaSet::import_snapshot(&bad).is_none());
+    }
+
+    #[test]
+    fn snapshot_serials_roundtrip() {
+        let mut set = RoaSet::new();
+        set.add_roa(roa("1.1.1.0/24", 24, 13335));
+        set.set_serial_for("irrd3.net:3323", 700);
+        set.set_serial_for("rpki.example.com:3323", 42);
+
+        let loaded = RoaSet::import_snapshot(&set.export_snapshot()).unwrap();
+        assert_eq!(loaded.serial_for("irrd3.net:3323"), 700);
+        assert_eq!(loaded.serial_for("rpki.example.com:3323"), 42);
+        // unknown source on a multi-source snapshot -> 0 (full resync)
+        assert_eq!(loaded.serial_for("new.example.com:3323"), 0);
+        // header serial mirrors the latest write for legacy readers
+        assert_eq!(loaded.serial, 42);
+
+        // true v1 file: no serials section at all. An empty-map
+        // export ends its body with a 4-byte zero count; strip it
+        // and re-checksum to reproduce a pre-trailer snapshot.
+        let mut legacy = RoaSet::new();
+        legacy.serial = 999;
+        legacy.add_roa(roa("2.2.2.0/24", 24, 3356));
+        let v2 = legacy.export_snapshot();
+        let body_len = v2.len() - 4; // drop checksum
+        let mut v1 = v2[..body_len - 4].to_vec(); // drop serials count
+        let sum = snapshot_checksum(&v1);
+        v1.extend_from_slice(&sum.to_be_bytes());
+        let loaded = RoaSet::import_snapshot(&v1).unwrap();
+        assert_eq!(loaded.serial_for("anything:3323"), 999);
+        assert!(loaded.serials.is_empty());
     }
 
     #[test]

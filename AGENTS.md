@@ -65,11 +65,15 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   `{database}.roas` every `roa_snapshot_secs` (default 600, 0=off;
   skipped for `:memory:`) via `RoaSet::export_snapshot`/`import_snapshot`
   (binary codec, ~25B/ROA, versioned magic "XBROA1" + checksum).
-  On boot the snapshot loads into the SharedRoaSet; the RTR client's
-  resume serial is read FROM THE SET (`try_read` at session start --
-  only the client writes it, never between sessions), so a missing or
-  corrupt snapshot yields serial 0 and a full resync. kv
-  `rtr:last_serial` is still written per EOD but nothing reads it.
+  On boot the snapshot loads into the SharedRoaSet; each RTR client's
+  resume serial is read FROM THE SET under its configured endpoint key
+  (`try_read` at session start -- only the client writes it, never
+  between sessions), so a missing or corrupt snapshot yields serial 0
+  and a full resync. Multiple endpoints (`rtr_addr` + `rtr_addrs`)
+  each get their own client + `serials[addr]` entry; the snapshot
+  carries a per-source serial trailer (old readers ignore trailing
+  bytes, old files simply lack the trailer and fall back to the
+  header serial). kv `rtr:serial:{addr}` is still written per EOD.
   Verified: 1,047,802 ROAs resume to EOD in ~0.4s vs ~21s full sync;
   a rejected old-format snapshot correctly forced full resync.
   Snapshot races are safe (ROA ops idempotent; serial only bumps at EOD).
@@ -89,7 +93,11 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   returns {needs_setup, require_auth, token_required}; the SPA boot
   renders a setup screen (first run, token field iff token_required)
   or a login gate (require_auth && anonymous), both ending in
-  location.reload().
+  location.reload(). Roles: `admin` full access, `user` read-only
+  (mutations 403 via require_admin middleware; users CRUD +
+  change-password are the only user-facing write paths a `user`
+  role can still hit). `POST /auth/password` self-service change,
+  `GET/PUT/DELETE /auth/users/{id}` admin user management.
 - **Notifiers**: `notifiers` table + `/api/notifiers` CRUD; engine
   `notify::NotifierHub` dispatches alert.open/renotify/resolved on a
   spawned task (never blocks alert path). Formats json|slack|discord|
@@ -148,6 +156,17 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   RTR currently serves 0 ASPA objects -- coverage depends on the
   configured RTR publishing them (snapshot codec already round-trips
   them).
+- **setmem monitor** (IRR set membership): monitor kind `setmem`,
+  params `targets[]` (ASNs like "13335"/"AS13335" -> reverse lookup
+  via `/api/member-of?target=`; anything else -> `/api/set-expansion?name=`)
+  + `interval_seconds` (clamped 300..86400, default 900). Periodic
+  `setmem_sweep` diffs canonical membership signatures
+  (`src:class:pk` for member-of, `src:member` for expansion);
+  first observation only baselines, later diffs raise kind=`setmem`
+  sev=medium (ASN targets) / low (set targets), dedup
+  `setmem:{target}` (bumps count per change, resolves only when the
+  target leaves the monitor params). State lives in
+  `MonitorState.setmem_state`, bounded by configured targets.
 - **newprefix/asn-monitor one-shot state is in-memory** -- re-fires
   after restart (by design for v1). All per-condition maps
   (fired_once, last_fired, irr_checked, path_baseline, renotify_at)

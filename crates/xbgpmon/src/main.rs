@@ -57,6 +57,13 @@ fn load_config(path: &PathBuf) -> Result<Config> {
     if let Ok(v) = std::env::var("XBGPMON_RTR_ADDR") {
         cfg.rtr_addr = if v.is_empty() { None } else { Some(v) };
     }
+    if let Ok(v) = std::env::var("XBGPMON_RTR_ADDRS") {
+        cfg.rtr_addrs = v
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
     Ok(cfg)
 }
 

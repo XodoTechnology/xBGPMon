@@ -120,8 +120,9 @@ Environment overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`,
 See `xbgpmon.toml.example`. Key knobs:
 
 - `sources[]` -- one or more BGP feeds (see file for per-kind params)
-- `irrd3_url` / `rtr_addr` -- enrichment endpoints (defaults target
-  irrd3.net)
+- `irrd3_url` / `rtr_addr` / `rtr_addrs` -- enrichment endpoints
+  (defaults target irrd3.net; multiple RTR endpoints get parallel
+  clients, each tracking its own session serial)
 - `fadeoff_secs`, `notify_interval_secs` -- alert throttling
 - `alert_retention_days` -- resolved-alert retention (default 30, 0 =
   keep forever; `POST /api/alerts/purge` for manual runs)

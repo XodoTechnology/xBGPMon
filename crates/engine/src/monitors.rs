@@ -35,6 +35,11 @@ pub struct MonitorParams {
     pub moas_min_peers: u32,
     /// visibility sweep interval (seconds)
     pub visibility_interval_secs: u64,
+    /// setmem: IRR targets to track (ASNs and/or set names)
+    pub setmem_targets: Vec<String>,
+    /// setmem sweep interval (seconds); upstream responses are
+    /// cached ~15-30min so shorter cadences mostly hit cache
+    pub setmem_interval_secs: u64,
 }
 
 impl MonitorParams {
@@ -50,6 +55,8 @@ impl MonitorParams {
             path_min_peers: 3,
             moas_min_peers: 2,
             visibility_interval_secs: 60,
+            setmem_targets: Vec::new(),
+            setmem_interval_secs: 900,
         };
         for m in instances.iter().filter(|m| m.enabled) {
             let g = |k: &str| m.params.get(k).and_then(|v| v.as_u64());
@@ -101,11 +108,36 @@ impl MonitorParams {
                         p.moas_min_peers = v as u32;
                     }
                 }
+                "setmem" | "set_membership" => {
+                    if let Some(arr) = m.params.get("targets").and_then(|x| x.as_array()) {
+                        p.setmem_targets.extend(arr.iter().filter_map(|x| {
+                            x.as_str()
+                                .map(|s| s.trim().to_string())
+                                .or_else(|| x.as_u64().map(|n| n.to_string()))
+                                .filter(|s| !s.is_empty())
+                        }));
+                    }
+                    if let Some(one) = m.params.get("target") {
+                        if let Some(s) = one.as_str() {
+                            let s = s.trim();
+                            if !s.is_empty() {
+                                p.setmem_targets.push(s.to_string());
+                            }
+                        } else if let Some(n) = one.as_u64() {
+                            p.setmem_targets.push(n.to_string());
+                        }
+                    }
+                    if let Some(v) = g("interval_seconds").or(g("interval_secs")) {
+                        p.setmem_interval_secs = v.clamp(300, 86400);
+                    }
+                }
                 _ => {}
             }
         }
         p.asn_monitor_asns.sort_unstable();
         p.asn_monitor_asns.dedup();
+        p.setmem_targets.sort();
+        p.setmem_targets.dedup();
         p
     }
 }
@@ -134,6 +166,16 @@ pub struct MonitorState {
     pub irr_checked: DashMap<String, i64>,
     /// alert dedup_key -> Instant of last renotify dispatch
     pub renotify_at: DashMap<String, std::time::Instant>,
+    /// setmem target -> last observed membership set + check time
+    pub setmem_state: DashMap<String, SetmemEntry>,
+}
+
+/// Last-seen IRR membership for one setmem target. `members` holds
+/// the canonical signature entries ("SRC:class:pk" for ASN targets,
+/// raw member strings for set targets); `checked_at` paces the sweep.
+pub struct SetmemEntry {
+    pub members: std::collections::BTreeSet<String>,
+    pub checked_at: i64,
 }
 
 impl MonitorState {
@@ -147,6 +189,7 @@ impl MonitorState {
             irr_pending: DashSet::new(),
             irr_checked: DashMap::new(),
             renotify_at: DashMap::new(),
+            setmem_state: DashMap::new(),
         }
     }
 }
@@ -608,6 +651,159 @@ pub async fn asn_irr_sweep(
     (raise, resolve)
 }
 
+/// Periodic IRR set-membership checks ("setmem" monitor). ASN
+/// targets are reverse-looked-up -- which sets contain them -- via
+/// /api/member-of; set-name targets are expanded -- who they
+/// contain -- via /api/set-expansion. Membership diffs raise
+/// "setmem" alerts; the first observation only records a baseline.
+pub async fn setmem_sweep(
+    irrd: &xbgpmon_enrich::IrrdClient,
+    state: &MonitorState,
+    targets: &[String],
+    interval_secs: i64,
+) -> Vec<Alert> {
+    let mut out = Vec::new();
+    let now = chrono::Utc::now().timestamp();
+    // forget state for targets no longer configured
+    {
+        let keep: HashSet<&str> = targets.iter().map(|s| s.as_str()).collect();
+        state.setmem_state.retain(|k, _| keep.contains(k.as_str()));
+    }
+    for raw in targets.iter().take(200) {
+        let target = raw.trim();
+        if target.is_empty() {
+            continue;
+        }
+        let recent = state
+            .setmem_state
+            .get(target)
+            .map(|e| now - e.checked_at < interval_secs)
+            .unwrap_or(false);
+        if recent {
+            continue;
+        }
+
+        // "AS13335"/"13335" -> member-of; anything else -> expansion
+        let digits = target.strip_prefix("AS").unwrap_or(target);
+        let is_asn = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        let fetched = if is_asn {
+            match digits.parse::<u32>() {
+                Ok(n) => irrd
+                    .member_of(&format!("AS{n}"))
+                    .await
+                    .map(|v| memberof_signature(&v)),
+                Err(_) => None,
+            }
+        } else {
+            irrd.set_expansion(target).await.map(|v| expansion_signature(&v))
+        };
+        // upstream error: leave checked_at stale so the next sweep retries
+        let Some(members) = fetched else { continue };
+
+        let (added, removed, baseline) = {
+            let mut entry = state
+                .setmem_state
+                .entry(target.to_string())
+                .or_insert_with(|| SetmemEntry {
+                    members: Default::default(),
+                    checked_at: 0,
+                });
+            let baseline = entry.checked_at == 0;
+            let added: Vec<String> =
+                members.difference(&entry.members).cloned().collect();
+            let removed: Vec<String> =
+                entry.members.difference(&members).cloned().collect();
+            entry.members = members;
+            entry.checked_at = now;
+            (added, removed, baseline)
+        };
+        if baseline || (added.is_empty() && removed.is_empty()) {
+            continue;
+        }
+
+        let direction = if is_asn { "sets-containing" } else { "members" };
+        let subject = if is_asn {
+            format!("AS{digits}")
+        } else {
+            target.to_string()
+        };
+        out.push(alert(
+            "setmem",
+            if is_asn { Severity::Medium } else { Severity::Low },
+            None,
+            None,
+            digits.parse::<u32>().ok().filter(|_| is_asn),
+            format!(
+                "{} IRR {} changed: +{} / -{}",
+                subject,
+                if is_asn { "set membership" } else { "member list" },
+                added.len(),
+                removed.len()
+            ),
+            json!({
+                "target": target,
+                "direction": direction,
+                "added": added.iter().take(50).collect::<Vec<_>>(),
+                "removed": removed.iter().take(50).collect::<Vec<_>>(),
+                "added_count": added.len(),
+                "removed_count": removed.len(),
+            }),
+            format!("setmem:{target}"),
+        ));
+    }
+    out
+}
+
+/// Canonical membership signature for /api/member-of responses:
+/// "SOURCE:class:pk" per set entry plus aut-num mentions.
+fn memberof_signature(v: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    if let Some(sets) = v.get("sets").and_then(|s| s.as_object()) {
+        for (src, classes) in sets {
+            if let Some(cls) = classes.as_object() {
+                for (class, items) in cls {
+                    if let Some(arr) = items.as_array() {
+                        for it in arr {
+                            if let Some(pk) = it.get("pk").and_then(|p| p.as_str()) {
+                                out.insert(format!("{src}:{class}:{pk}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(arr) = v.get("autnums").and_then(|a| a.as_array()) {
+        for it in arr {
+            if let Some(pk) = it.get("pk").and_then(|p| p.as_str()) {
+                let src = it
+                    .get("source")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("?");
+                out.insert(format!("{src}:aut-num:{pk}"));
+            }
+        }
+    }
+    out
+}
+
+/// Canonical member signature for /api/set-expansion responses:
+/// "source:member" per member across all source variants.
+fn expansion_signature(v: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    if let Some(rows) = v.get("rows").and_then(|r| r.as_array()) {
+        for row in rows {
+            let src = row.get("source").and_then(|s| s.as_str()).unwrap_or("?");
+            if let Some(members) = row.get("members").and_then(|m| m.as_array()) {
+                for m in members.iter().filter_map(|x| x.as_str()) {
+                    out.insert(format!("{src}:{m}"));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Periodic visibility evaluation for all watches.
 /// Returns (alerts_to_raise, dedup_keys_to_resolve).
 pub async fn visibility_sweep(
@@ -673,7 +869,10 @@ pub async fn visibility_sweep(
 /// (prefix,origin) peer count drops to 0.
 pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> Vec<String> {
     let syncing = ctx.rib.syncing_sources();
-    let moas_min_peers = ctx.state.params.read().await.moas_min_peers as usize;
+    let (moas_min_peers, setmem_targets) = {
+        let p = ctx.state.params.read().await;
+        (p.moas_min_peers as usize, p.setmem_targets.clone())
+    };
     let mut out = Vec::new();
     for (dedup, prefix_text) in open_keys {
         // dedup formats: "hijack:{wid}:{prefix}:{asn}", "rpki:{prefix}:{asn}:invalid"
@@ -862,6 +1061,14 @@ pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> 
                 if !still_violating {
                     out.push(dedup.clone());
                 }
+            }
+        } else if parts.first() == Some(&"setmem") {
+            // dedup "setmem:{target}" -- target can itself contain
+            // ':' (set names do), so rejoin the tail. Resolve when
+            // the target was dropped from the monitor params.
+            let target = parts[1..].join(":");
+            if !setmem_targets.iter().any(|t| t == &target) {
+                out.push(dedup.clone());
             }
         }
         let _ = prefix_text;
