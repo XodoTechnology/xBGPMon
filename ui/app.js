@@ -993,12 +993,22 @@ pages.settings = async (main) => {
       { k: "live_manager_url", label: "Live manager URL", ph: "https://live-manager-api.bgproutes.io", def: "https://live-manager-api.bgproutes.io" },
       { k: "subscription_mode", label: "Subscription mode", type: "select", opts: ["prefixes", "key"], def: "prefixes" },
     ],
+    mrt_updates: [
+      { k: "listing_url", label: "Listing URL", ph: "https://archive.routeviews.org/route-views2/bgpdata/{month}/UPDATES/", def: "https://archive.routeviews.org/route-views2/bgpdata/{month}/UPDATES/" },
+      { k: "collector", label: "Collector label", ph: "route-views2 (default: first URL path segment)" },
+      { k: "poll_secs", label: "Poll interval (s)", type: "num", def: 300 },
+      { k: "max_files", label: "Max files per poll", type: "num", def: 8 },
+      { k: "start_mode", label: "Start mode", type: "select", opts: ["latest", "all"], def: "latest" },
+      { k: "prefix", label: "Only this prefix", ph: "optional filter" },
+      { k: "peer_asn", label: "Only this peer ASN", type: "num" },
+    ],
   };
   const SRC_KIND_HINTS = {
     ris_live: "RIPE RIS Live websocket. 'prefixes' mode subscribes per watched prefix (~10k cap); 'all' streams the full table (needed for ASN monitors).",
     irrd3_feed: "Polls an IRRd3 instance's observed-BGP API for watched prefixes. Snapshot-resolution coverage, complements live feeds.",
     mrt_dump: "Periodic MRT TABLE_DUMP_V2 RIB snapshot (RouteViews/RIS archives). Full-table baseline, hours resolution.",
     bgproutes_live: "bgproutes.io live stream (bgproutes/ris/routeviews VPs, BGP+BMP). API key from bgproutes.io; ~10 prefixes per key.",
+    mrt_updates: "Polls a route-collector archive's update files (RouteViews, RIPE RIS .bz2 BGP4MP). Real collector BGP updates, ~15min file cadence. 'latest' start skips backlog; 'all' drains it.",
   };
   const srcList = Array.isArray(sources) ? sources : [];
   const statusDot = (st) => !st ? `<span class="sub">no status</span>`
@@ -1273,6 +1283,9 @@ function renderSetupWizard() {
     { name: "irrd3", kind: "irrd3_feed", label: "irrd3.net feed",
       desc: "Polls irrd3.net's observed-BGP API for your watches -- snapshot coverage of more collectors. Pairs well with RIS Live.",
       params: { base_url: "https://irrd3.net", interval_secs: 60, max_prefixes: 50 } },
+    { name: "rvupd", kind: "mrt_updates", label: "RouteViews updates",
+      desc: "Route collector update files (route-views2 archive, .bz2 BGP4MP, ~15min cadence). Heavier feed -- full table churn, no API key needed.",
+      params: { listing_url: "https://archive.routeviews.org/route-views2/bgpdata/{month}/UPDATES/", start_mode: "latest", poll_secs: 300, max_files: 4 } },
     { name: "bgpr", kind: "bgproutes_live", label: "bgproutes.io",
       desc: "Second live vantage-point mix (bgproutes/ris/routeviews, BGP+BMP). Needs a free API key from bgproutes.io.",
       params: { subscription_mode: "prefixes" }, needsKey: "api_key" },
@@ -1410,7 +1423,8 @@ pages.help = async (main) => {
 sources[] kinds (also manageable in Settings &rarr; BGP sources, no config edit needed):
 <b>ris_live</b> (params: url, subscription_mode=prefixes|all, host, moreSpecific passthrough),
 <b>irrd3_feed</b> (params: base_url, interval_secs, max_prefixes), <b>mrt_dump</b> (TABLE_DUMP_V2 snapshots),
-<b>bgproutes_live</b> (params: api_key or BGP_API_KEY env, subscription_mode=prefixes|key; ~10 prefixes per key).<br>
+<b>bgproutes_live</b> (params: api_key or BGP_API_KEY env, subscription_mode=prefixes|key; ~10 prefixes per key),
+<b>mrt_updates</b> (params: listing_url with {month}, file_regex, collector, poll_secs, max_files, start_mode=latest|all, prefix, peer_asn -- RouteViews/RIS update archives).<br>
 Key options: <b>rtr_addr</b> + <b>rtr_addrs</b> (RFC 8210 ROA/ASPA sync, per-source serials), <b>irrd3_url</b>,
 <b>require_auth</b>, <b>bootstrap_admin_token</b>, <b>fadeoff_secs</b>, <b>notify_interval_secs</b>,
 <b>roa_snapshot_secs</b>, <b>alert_retention_days</b>, <b>update_repo</b> (GitHub slug for update checks).<br>

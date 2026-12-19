@@ -14,6 +14,8 @@
 //!              useful as a fallback or for collectors we don't run.
 //!   bgproutes_live bgproutes.io live WebSocket (API-key auth,
 //!              prefix-scoped; aggregates bgproutes/ris/routeviews VPs)
+//!   mrt_updates  Poll a collector archive's update files
+//!              (RouteViews / RIPE RIS .bz2 BGP4MP streams)
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -24,6 +26,7 @@ use xbgpmon_core::{BgpEvent, SourceStatus};
 pub mod bgproutes;
 pub mod irrd_feed;
 pub mod mrt;
+pub mod mrt_updates;
 pub mod ris_live;
 
 /// Messages flowing out of a connector.
@@ -68,6 +71,7 @@ pub fn build(name: &str, kind: &str, params: &Value) -> anyhow::Result<SharedCon
         "mrt_dump" => Ok(Arc::new(mrt::MrtDump::new(name, params.clone()))),
         "irrd3_feed" => Ok(Arc::new(irrd_feed::IrrdFeed::new(name, params.clone()))),
         "bgproutes_live" => Ok(Arc::new(bgproutes::BgproutesLive::new(name, params.clone()))),
+        "mrt_updates" => Ok(Arc::new(mrt_updates::MrtUpdates::new(name, params.clone()))),
         other => Err(anyhow::anyhow!("unknown connector kind '{other}'")),
     }
 }

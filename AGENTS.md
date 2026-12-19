@@ -31,7 +31,8 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
 - `crates/stream` -- `Connector` trait; `SourceMsg` = Event|Status|
   Snapshot{Begin,End}. Connectors: `ris_live` (RIPE RIS Live WS),
   `mrt_dump` (TABLE_DUMP_V2), `irrd3_feed` (/api/bgp/prefix poller),
-  `bgproutes_live` (bgproutes.io WS, API-key auth).
+  `bgproutes_live` (bgproutes.io WS, API-key auth),
+  `mrt_updates` (RouteViews/RIS update-file archives).
 - **UI-managed sources**: `sources` table (name PK, kind, enabled,
   params JSON) + `/api/source-configs` CRUD (Settings > BGP sources).
   `Engine::effective_sources()` merges TOML `sources[]` (base) with DB
@@ -205,6 +206,25 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   real peer -> peer/peer_asn, vp stays collector). peer_asn comes from
   those fields (NOT as-path) so announce/withdraw peer_keys match.
   API keys cap at ~10 associated prefixes (their docs).
+- **mrt_updates**: polls `{listing_url}` (template, `{month}` ->
+  YYYY.MM) for files matching `file_regex` (default
+  `[A-Za-z0-9_-]+\.\d{8}\.\d{4}\.bz2`), sorted by embedded
+  YYYYMMDD.HHMM stamp; `start_mode`="latest" seeds last_key at newest
+  (in-memory only, no backlog on restart), "all" drains up to
+  `max_files`/poll oldest-first. Records are MRT type 16/17
+  (BGP4MP/BGP4MP_ET): ET carries a 4B microsecond ts INSIDE Length;
+  subtypes 1/6 = MESSAGE(_LOCAL) 2-byte AS fields, 4/7 =
+  MESSAGE(_AS4)(_LOCAL) 4-byte; peer hdr = peer_as local_as ifindex(2)
+  afi(2) peer_ip local_ip (afi 1=v4 4B, 2=v6 16B). AS4 subtype AS_PATH
+  uses 4-byte ASNs (same seg encoding as TABLE_DUMP_V2 -- reuse
+  mrt::parse_as_path_value); 2-byte subtype gets a local parser +
+  prefers AS4_PATH attr(17). MP_REACH(14)/MP_UNREACH(15) handled for
+  afi 1/2 safi 1 (v6 updates ONLY come via MP attrs). Verified vs real
+  route-views2 file: ~109k records -> ~300k prefix events/file.
+- **Compression is detected by magic bytes** (BZh=bzip2, 1f8b=gzip),
+  NOT filename: `download()` stages to `.bin` temp paths so
+  `ends_with(".gz"/".bz2")` never matches. mrt_dump had this latent
+  bug too (would parse gz dumps as raw) -- fixed same way.
 - **MRT AS_PATH wire format (verified vs real RIS bview 2026-12)**:
   TABLE_DUMP_V2 stores AS_SEQUENCE(2)/AS_SET(1) with 4-octet ASNs;
   types 3/4 are AS_CONFED_* (2-octet, stripped). AS4_PATH attr (17)
@@ -215,7 +235,10 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   places.
 - Verified live: ris_live WS subs acked + updates flow (2026-12);
   mrt_dump verified vs spec-correct synthetic dump + real bview byte
-  inspection; irrd3_feed + RTR ROA sync verified.
+  inspection; irrd3_feed + RTR ROA sync verified; mrt_updates verified
+  end-to-end vs real route-views2 archive (2.3M events ingested,
+  watched prefixes tracked in RIB, visibility alerts with correct
+  4-byte AS paths).
 
 ## Reference
 

@@ -32,6 +32,10 @@
   - `bgproutes_live` -- bgproutes.io live WebSocket (API-key auth,
     prefix-scoped; aggregates bgproutes/ris/routeviews vantage points,
     plain BGP + BMP peers)
+  - `mrt_updates` -- polls route-collector update archives
+    (RouteViews `route-viewsN`, RIPE RIS `rrcNN`) for `.bz2` BGP4MP
+    update files; real collector BGP updates on the archive's publish
+    cadence, no API key needed
 - **Monitors** (per-watch flags + configurable instances):
   - `hijack` -- unexpected origin ASN above a peer threshold
   - `visibility` -- watched prefix losing peer coverage (confirm +

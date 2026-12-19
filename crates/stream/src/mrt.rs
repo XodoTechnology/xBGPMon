@@ -16,7 +16,7 @@
 use anyhow::anyhow;
 use async_trait::async_trait;
 use serde_json::Value;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -53,7 +53,7 @@ pub struct MrtRow {
     pub ts: u32,
 }
 
-struct MrtReader<R: Read> {
+pub(crate) struct MrtReader<R: Read> {
     fh: R,
     buf: Vec<u8>,
     pos: usize,
@@ -61,10 +61,10 @@ struct MrtReader<R: Read> {
 }
 
 impl<R: Read> MrtReader<R> {
-    fn new(fh: R) -> Self {
+    pub(crate) fn new(fh: R) -> Self {
         Self { fh, buf: Vec::with_capacity(4 << 20), pos: 0, eof: false }
     }
-    fn need(&mut self, n: usize) -> bool {
+    pub(crate) fn need(&mut self, n: usize) -> bool {
         while self.buf.len() - self.pos.min(self.buf.len()) < n {
             if self.eof {
                 return false;
@@ -87,7 +87,7 @@ impl<R: Read> MrtReader<R> {
         }
         true
     }
-    fn bytes(&mut self, n: usize) -> Vec<u8> {
+    pub(crate) fn bytes(&mut self, n: usize) -> Vec<u8> {
         self.need(n);
         // Clamp the cursor: a truncated record at EOF must never
         // leave pos beyond buf.len() (the next need() would panic
@@ -98,17 +98,17 @@ impl<R: Read> MrtReader<R> {
         self.pos = start + take;
         s
     }
-    fn skip(&mut self, n: usize) {
+    pub(crate) fn skip(&mut self, n: usize) {
         self.need(n);
         let start = self.pos.min(self.buf.len());
         self.pos = (start + n).min(self.buf.len());
     }
 }
 
-fn be16(b: &[u8], o: usize) -> u16 {
+pub(crate) fn be16(b: &[u8], o: usize) -> u16 {
     u16::from_be_bytes([b[o], b[o + 1]])
 }
-fn be32(b: &[u8], o: usize) -> u32 {
+pub(crate) fn be32(b: &[u8], o: usize) -> u32 {
     u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
@@ -176,7 +176,7 @@ fn peer_index(p: &[u8]) -> Vec<PeerEnt> {
 /// 3=AS_CONFED_SEQUENCE, 4=AS_CONFED_SET are 2-octet confederation
 /// segments and are stripped from the path. SET members are unordered;
 /// only the last contributes as the origin fallback.
-fn parse_as_path_value(p: &[u8], vo: usize, vend: usize) -> (u32, Vec<u32>) {
+pub(crate) fn parse_as_path_value(p: &[u8], vo: usize, vend: usize) -> (u32, Vec<u32>) {
     let mut last_seq: u32 = 0;
     let mut last_set: u32 = 0;
     let mut path: Vec<u32> = Vec::new();
@@ -250,11 +250,17 @@ fn as_path(p: &[u8], mut o: usize, end: usize) -> (u32, Vec<u32>) {
 /// Parse an MRT dump (plain or .gz path), invoking cb per RIB entry.
 pub fn routes(path: &str, cb: &mut dyn FnMut(MrtRow)) -> MrtStats {
     let mut stats = MrtStats::default();
-    let file = match std::fs::File::open(path) {
+    let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(_) => return stats,
     };
-    let is_gz = path.ends_with(".gz");
+    // Detect compression by magic, not filename: the connector stages
+    // downloads to a .bin temp path so ends_with() never matches.
+    // 1f 8b = gzip. (bzip2 update files are handled by mrt_updates.)
+    let mut magic = [0u8; 2];
+    let n = file.read(&mut magic).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let is_gz = n >= 2 && magic == [0x1f, 0x8b];
     let mut reader: MrtReader<Box<dyn Read>> = if is_gz {
         MrtReader::new(Box::new(flate2::read::MultiGzDecoder::new(file)) as Box<dyn Read>)
     } else {
@@ -548,7 +554,7 @@ impl MrtDump {
 
 /// Download `url` to a temp file (supports http(s) and local paths).
 /// `timeout_secs` bounds the whole transfer; local copies ignore it.
-async fn download(url: &str, timeout_secs: u64) -> anyhow::Result<PathBuf> {
+pub(crate) async fn download(url: &str, timeout_secs: u64) -> anyhow::Result<PathBuf> {
     let is_remote = url.starts_with("http://") || url.starts_with("https://");
     let dest = std::env::temp_dir().join(format!(
         "xbgpmon-mrt-{}-{}.bin",
