@@ -94,7 +94,14 @@ impl RisLive {
                 if k == "url" || k == "subscription_mode" {
                     continue;
                 }
-                dst.insert(k.clone(), v.clone());
+                // Accept snake_case aliases for the RIS camelCase
+                // fields so TOML params read naturally.
+                let key = match k.as_str() {
+                    "more_specific" => "moreSpecific",
+                    "less_specific" => "lessSpecific",
+                    other => other,
+                };
+                dst.insert(key.to_string(), v.clone());
             }
         }
         sub

@@ -2471,6 +2471,7 @@ dependencies = [
  "xbgpmon-enrich",
  "xbgpmon-pfx",
  "xbgpmon-store",
+ "xbgpmon-stream",
 ]
 
 [[package]]
