@@ -29,6 +29,9 @@
   - `irrd3_feed` -- polls an IRRd3 instance's observed-BGP API
     (`/api/bgp/prefix`) for watched prefixes; snapshot-resolution
     coverage of collectors you don't subscribe to live
+  - `bgproutes_live` -- bgproutes.io live WebSocket (API-key auth,
+    prefix-scoped; aggregates bgproutes/ris/routeviews vantage points,
+    plain BGP + BMP peers)
 - **Monitors** (per-watch flags + configurable instances):
   - `hijack` -- unexpected origin ASN above a peer threshold
   - `visibility` -- watched prefix losing peer coverage (confirm +

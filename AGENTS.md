@@ -30,7 +30,8 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   users/sessions/api_keys/layouts/kv. `resolve_*` return transitioned ids.
 - `crates/stream` -- `Connector` trait; `SourceMsg` = Event|Status|
   Snapshot{Begin,End}. Connectors: `ris_live` (RIPE RIS Live WS),
-  `mrt_dump` (TABLE_DUMP_V2), `irrd3_feed` (/api/bgp/prefix poller).
+  `mrt_dump` (TABLE_DUMP_V2), `irrd3_feed` (/api/bgp/prefix poller),
+  `bgproutes_live` (bgproutes.io WS, API-key auth).
 - `crates/enrich` -- `IrrdClient` (HTTP API+cache), `RtrClient`
   (RFC 8210 vs irrd3.net:3323), `RoaSet` (ROV trie + ASPA).
 - `crates/engine` -- watch trie, RIB (per source/collector/prefix peer
@@ -173,6 +174,20 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   are pruned hourly at 30d via `monitors::prune_state`; worst case is
   a silent re-warm or dedup-bumped re-fire.
 - RIS Live practical sub cap ~10k prefixes (engine truncates feed).
+- **bgproutes_live**: WS `wss://websocket.bgproutes.io/?api_key=K`;
+  prefix association via GET `{live_manager}/update_live_prefixes?
+  api_key=K&new_pfxs=csv` (params `live_manager_url`, default
+  live-manager-api.bgproutes.io). Re-asserted on watch-feed change and
+  every 3h (server lapses associations after ~4h idle). `subscription_
+  mode`="prefixes" (default, pushes feed) | "key" (passive, uses
+  dashboard-bound prefixes). Wire: announce iff `prefixes` key present
+  (comma-sep); withdraw prefix key unverified -- parser tries
+  "withdraws" then withdrawn_prefixes/withdrawn/prefix fallbacks, fix
+  once real traffic is seen. `vp`="asn_ip" is the peer for `update`,
+  parent exporter for `bmp_update` (then `bmp_peer`="asn_ip" is the
+  real peer -> peer/peer_asn, vp stays collector). peer_asn comes from
+  those fields (NOT as-path) so announce/withdraw peer_keys match.
+  API keys cap at ~10 associated prefixes (their docs).
 - **MRT AS_PATH wire format (verified vs real RIS bview 2026-12)**:
   TABLE_DUMP_V2 stores AS_SEQUENCE(2)/AS_SET(1) with 4-octet ASNs;
   types 3/4 are AS_CONFED_* (2-octet, stripped). AS4_PATH attr (17)

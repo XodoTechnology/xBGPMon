@@ -68,6 +68,17 @@ alert_retention_days = 30
 #   params.base_url       default https://irrd3.net
 #   params.interval_secs  poll period (default 300)
 #   params.max_prefixes   cap (default 500)
+#
+# kind "bgproutes_live": bgproutes.io live websocket (aggregates
+#   bgproutes/ris/routeviews vantage points).
+#   params.api_key        required (or BGP_API_KEY env var)
+#   params.url            default wss://websocket.bgproutes.io
+#   params.live_manager_url  default https://live-manager-api.bgproutes.io
+#   params.subscription_mode  "prefixes" (push the watch list via the
+#                         manager API, default) or "key" (stream whatever
+#                         prefixes are already bound to the key)
+#   NOTE: bgproutes allows ~10 prefixes per API key; larger watch sets
+#   need extra keys or their sales contact.
 
 [[sources]]
 name = "ris"
@@ -81,3 +92,11 @@ params = { url = "wss://ris-live.ripe.net/v1/ws/", subscription_mode = "prefixes
 # kind = "irrd3_feed"
 # enabled = true
 # params = { base_url = "https://irrd3.net", interval_secs = 300 }
+
+# Example: bgproutes.io live stream (needs an API key from
+# https://www.bgproutes.io -- generate under API Key section)
+# [[sources]]
+# name = "bgpr"
+# kind = "bgproutes_live"
+# enabled = true
+# params = { api_key = "YOUR_KEY", subscription_mode = "prefixes" }

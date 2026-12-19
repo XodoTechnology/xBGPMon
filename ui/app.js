@@ -1097,7 +1097,8 @@ pages.help = async (main) => {
 
     ${sec("Config file quick reference", `<div class="mono sub" style="font-size:12px;line-height:1.7">
 sources[] kinds: <b>ris_live</b> (params: url, subscription_mode=prefixes|all, collector host, moreSpecific passthrough),
-<b>irrd3_feed</b> (params: base_url, interval_secs, max_prefixes), <b>mrt_dump</b> (TABLE_DUMP_V2 snapshots).<br>
+<b>irrd3_feed</b> (params: base_url, interval_secs, max_prefixes), <b>mrt_dump</b> (TABLE_DUMP_V2 snapshots),
+<b>bgproutes_live</b> (params: api_key or BGP_API_KEY env, subscription_mode=prefixes|key; ~10 prefixes per key).<br>
 Key options: <b>rtr_addr</b> + <b>rtr_addrs</b> (RFC 8210 ROA/ASPA sync, per-source serials), <b>irrd3_url</b>,
 <b>require_auth</b>, <b>bootstrap_admin_token</b>, <b>fadeoff_secs</b>, <b>notify_interval_secs</b>,
 <b>roa_snapshot_secs</b>, <b>alert_retention_days</b>, <b>update_repo</b> (GitHub slug for update checks).<br>

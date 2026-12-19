@@ -12,6 +12,8 @@
 //!   irrd3_feed Poll an IRRd3 instance's observed-BGP API
 //!              (/api/bgp/prefix) -- snapshot-resolution source,
 //!              useful as a fallback or for collectors we don't run.
+//!   bgproutes_live bgproutes.io live WebSocket (API-key auth,
+//!              prefix-scoped; aggregates bgproutes/ris/routeviews VPs)
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -19,6 +21,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use xbgpmon_core::{BgpEvent, SourceStatus};
 
+pub mod bgproutes;
 pub mod irrd_feed;
 pub mod mrt;
 pub mod ris_live;
@@ -64,6 +67,7 @@ pub fn build(name: &str, kind: &str, params: &Value) -> anyhow::Result<SharedCon
         "ris_live" => Ok(Arc::new(ris_live::RisLive::new(name, params.clone()))),
         "mrt_dump" => Ok(Arc::new(mrt::MrtDump::new(name, params.clone()))),
         "irrd3_feed" => Ok(Arc::new(irrd_feed::IrrdFeed::new(name, params.clone()))),
+        "bgproutes_live" => Ok(Arc::new(bgproutes::BgproutesLive::new(name, params.clone()))),
         other => Err(anyhow::anyhow!("unknown connector kind '{other}'")),
     }
 }
