@@ -102,9 +102,12 @@ cargo build --release
 # open http://127.0.0.1:8080
 ```
 
-First run: open the UI -- it shows a setup screen to create the admin
-user (only needed once). If `bootstrap_admin_token` is set in the
-config, the setup token field appears and must match. Equivalent API:
+First run: open the UI -- a setup wizard walks you through creating
+the admin account, picking BGP data sources (RIS Live, irrd3.net
+feed, bgproutes.io), and optionally adding your first prefix watch.
+Everything lands in the database and can be changed later under
+Settings; `bootstrap_admin_token` optionally requires a config token
+before the admin account can be created. Equivalent API:
 
 ```bash
 curl -X POST localhost:8080/api/auth/bootstrap \

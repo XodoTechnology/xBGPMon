@@ -106,8 +106,11 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   non-admin gets 401/403); without it layouts resolve to the caller's
   uid (0 = anonymous bucket). `GET /api/auth/status` (always public)
   returns {needs_setup, require_auth, token_required}; the SPA boot
-  renders a setup screen (first run, token field iff token_required)
-  or a login gate (require_auth && anonymous), both ending in
+  renders a 3-step setup wizard on first run (admin account ->
+  BGP source presets via /api/source-configs -> optional first
+  watch; token field iff token_required, presets already present as
+  config sources get disabled to avoid shadowing) or a login gate
+  (require_auth && anonymous), both ending in
   location.reload(). Roles: `admin` full access, `user` read-only
   (mutations 403 via require_admin middleware; users CRUD +
   change-password are the only user-facing write paths a `user`

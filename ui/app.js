@@ -1182,40 +1182,163 @@ pages.settings = async (main) => {
 // Full-page setup (first run) or login gate (require_auth). Both
 // end in location.reload() so boot() re-runs with the new session.
 function renderAuth(mode) {
-  const isSetup = mode === "setup";
-  const needTok = isSetup && state.auth?.token_required;
+  if (mode === "setup") { renderSetupWizard(); return; }
   $("#main").innerHTML = `
     <div class="card" style="max-width:420px;margin:40px auto">
-      <h2>${isSetup ? "Initial setup" : "Log in"}</h2>
-      <div class="sub" style="margin-bottom:12px">${isSetup
-        ? "Create the admin account for this xBGPMon instance."
-        : "This instance requires authentication for all API access."}</div>
+      <h2>Log in</h2>
+      <div class="sub" style="margin-bottom:12px">This instance requires authentication for all API access.</div>
       <div class="form-row"><div><label>Username</label><input id="au-name" autocomplete="username"></div></div>
-      <div class="form-row"><div><label>Password</label><input id="au-pass" type="password" autocomplete="${isSetup ? "new-password" : "current-password"}"></div></div>
-      ${isSetup ? `<div class="form-row"><div><label>Confirm password</label><input id="au-pass2" type="password" autocomplete="new-password"></div></div>` : ""}
-      ${needTok ? `<div class="form-row"><div><label>Setup token</label><input id="au-token" type="password" placeholder="bootstrap_admin_token from config"></div></div>` : ""}
+      <div class="form-row"><div><label>Password</label><input id="au-pass" type="password" autocomplete="current-password"></div></div>
       <div id="au-err" class="sub" style="color:var(--bad,#f66);min-height:1.2em"></div>
-      <div style="margin-top:8px"><button id="au-go">${isSetup ? "Create admin" : "Log in"}</button></div>
+      <div style="margin-top:8px"><button id="au-go">Log in</button></div>
     </div>`;
   $("#au-go").onclick = async () => {
     const err = $("#au-err");
     err.textContent = "";
-    const username = $("#au-name").value.trim();
-    const password = $("#au-pass").value;
     try {
-      if (isSetup) {
-        if (password !== $("#au-pass2").value) { err.textContent = "passwords do not match"; return; }
-        await api("/auth/bootstrap", { method: "POST", body: {
-          username, password,
-          token: needTok ? $("#au-token").value : null } });
-      }
-      await api("/auth/login", { method: "POST", body: { username, password } });
+      await api("/auth/login", { method: "POST", body: {
+        username: $("#au-name").value.trim(), password: $("#au-pass").value } });
       location.reload();
     } catch (e) { err.textContent = e.message; }
   };
   $("#au-pass")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("#au-go").click();
   });
+}
+
+// First-run wizard: admin account -> pick BGP sources -> optional
+// first watch -> done. Sources go through /api/source-configs so they
+// land in the DB (Settings -> BGP sources can edit them later).
+function renderSetupWizard() {
+  const needTok = !!state.auth?.token_required;
+  const STEPS = ["Admin account", "Data sources", "First watch"];
+  let step = 0;
+  const card = document.createElement("div");
+  card.className = "card";
+  card.style.cssText = "max-width:560px;margin:40px auto";
+  $("#main").innerHTML = "";
+  $("#main").appendChild(card);
+
+  const paint = () => {
+    card.innerHTML = `
+      <h2>Initial setup</h2>
+      <div class="sub" style="margin-bottom:10px">Step ${step + 1} of ${STEPS.length} -- ${STEPS[step]}</div>
+      <div id="wz-body"></div>
+      <div id="wz-err" class="sub" style="color:var(--bad,#f66);min-height:1.2em"></div>
+      <div style="margin-top:10px;display:flex;gap:8px;justify-content:space-between">
+        <button class="ghost small" id="wz-back" ${step === 0 ? "disabled style='opacity:.4'" : ""}>back</button>
+        <button id="wz-next"></button>
+      </div>`;
+    $("#wz-back").onclick = () => { if (step > 0) { step--; paint(); } };
+    if (step === 0) paintAdmin();
+    else if (step === 1) paintSources();
+    else paintWatch();
+  };
+  const err = (m) => { $("#wz-err").textContent = m || ""; };
+
+  const finish = () => location.reload();
+
+  // ---- step 1: admin ----
+  const paintAdmin = () => {
+    $("#wz-body").innerHTML = `
+      <div class="form-row"><div><label>Username</label><input id="wz-name" autocomplete="username"></div></div>
+      <div class="form-row"><div><label>Password</label><input id="wz-pass" type="password" autocomplete="new-password"></div></div>
+      <div class="form-row"><div><label>Confirm password</label><input id="wz-pass2" type="password" autocomplete="new-password"></div></div>
+      ${needTok ? `<div class="form-row"><div><label>Setup token</label><input id="wz-token" type="password" placeholder="bootstrap_admin_token from config"></div></div>` : ""}
+      <div class="sub">This admin can manage everything. You can add read-only users later under Settings.</div>`;
+    $("#wz-next").textContent = "Create admin";
+    $("#wz-next").onclick = async () => {
+      err("");
+      const username = $("#wz-name").value.trim();
+      const password = $("#wz-pass").value;
+      if (!username || !password) { err("username and password required"); return; }
+      if (password !== $("#wz-pass2").value) { err("passwords do not match"); return; }
+      if (password.length < 8) { err("password must be at least 8 characters"); return; }
+      try {
+        await api("/auth/bootstrap", { method: "POST", body: {
+          username, password,
+          token: needTok ? $("#wz-token").value : null } });
+        await api("/auth/login", { method: "POST", body: { username, password } });
+        step = 1; paint();
+      } catch (e) { err(e.message); }
+    };
+    $("#wz-pass")?.addEventListener("keydown", (e) => { if (e.key === "Enter") $("#wz-next").click(); });
+  };
+
+  // ---- step 2: sources ----
+  const SOURCE_PRESETS = [
+    { name: "ris", kind: "ris_live", label: "RIPE RIS Live",
+      desc: "Real-time BGP updates from RIPE route collectors. Recommended -- works with zero extra config.",
+      params: { subscription_mode: "prefixes" } },
+    { name: "irrd3", kind: "irrd3_feed", label: "irrd3.net feed",
+      desc: "Polls irrd3.net's observed-BGP API for your watches -- snapshot coverage of more collectors. Pairs well with RIS Live.",
+      params: { base_url: "https://irrd3.net", interval_secs: 60, max_prefixes: 50 } },
+    { name: "bgpr", kind: "bgproutes_live", label: "bgproutes.io",
+      desc: "Second live vantage-point mix (bgproutes/ris/routeviews, BGP+BMP). Needs a free API key from bgproutes.io.",
+      params: { subscription_mode: "prefixes" }, needsKey: "api_key" },
+  ];
+  const paintSources = () => {
+    // Config-file sources may already exist; don't offer to shadow
+    // them with identical presets (a DB row would replace the
+    // config spec, e.g. downgrade subscription_mode).
+    api("/source-configs").then((existing) => {
+      const have = new Set((Array.isArray(existing) ? existing : []).map((s) => s.name));
+      $("#wz-body").innerHTML = `
+      <div class="sub" style="margin-bottom:10px">Pick at least one BGP data source -- you can change this anytime under Settings &rarr; BGP sources.${have.size ? ` <b>${have.size} source(s) already configured:</b> ${[...have].map(esc).join(", ")}.` : ""}</div>
+      <div id="wz-srcs">${SOURCE_PRESETS.map((p, i) => `
+        <label style="display:flex;gap:10px;align-items:flex-start;padding:10px;border:1px solid var(--border,#333);border-radius:8px;margin-bottom:8px;cursor:pointer">
+          <input type="checkbox" class="wz-src" value="${i}" ${i < 2 && !have.has(p.name) ? "checked" : ""} ${have.has(p.name) ? "disabled" : ""} style="margin-top:3px">
+          <span><b>${p.label}</b> <span class="sub">(${p.kind})</span>${have.has(p.name) ? ` <span class="sub">-- already configured</span>` : ""}<br><span class="sub">${p.desc}</span>
+          ${p.needsKey ? `<div style="margin-top:6px"><input class="wz-key" data-i="${i}" type="password" placeholder="API key" autocomplete="off" style="width:100%"></div>` : ""}
+          </span></label>`).join("")}
+      </div>
+      <div class="sub">Nothing selected = finish setup and add sources later.</div>`;
+    }).catch(() => {
+      $("#wz-body").innerHTML = `<div class="sub">could not load existing sources</div>`;
+    });
+    $("#wz-next").textContent = "Continue";
+    $("#wz-next").onclick = async () => {
+      err("");
+      const picked = [...$$("#wz-srcs .wz-src:checked")].map((c) => SOURCE_PRESETS[+c.value]);
+      for (const p of picked) {
+        const params = { ...p.params };
+        if (p.needsKey) {
+          const keyEl = $(`.wz-key[data-i="${SOURCE_PRESETS.indexOf(p)}"]`);
+          const key = keyEl?.value.trim();
+          if (!key) { err(`${p.label} needs an API key`); return; }
+          params[p.needsKey] = key;
+        }
+        try {
+          await api("/source-configs", { method: "POST", body: {
+            name: p.name, kind: p.kind, enabled: true, params } });
+        } catch (e) { err(`${p.label}: ${e.message}`); return; }
+      }
+      step = 2; paint();
+    };
+  };
+
+  // ---- step 3: first watch (optional) ----
+  const paintWatch = () => {
+    $("#wz-body").innerHTML = `
+      <div class="form-row"><div><label>Watch a prefix (optional)</label><input id="wz-pfx" placeholder="e.g. 1.1.1.0/24 or your own prefix"></div></div>
+      <div class="sub">A watch enables the per-prefix checks (hijack, visibility, RPKI). Leave empty to explore first and add watches later from the Watches page.</div>`;
+    $("#wz-next").textContent = "Finish setup";
+    $("#wz-next").onclick = async () => {
+      err("");
+      const pfx = $("#wz-pfx").value.trim();
+      if (pfx) {
+        try {
+          await api("/watches", { method: "POST", body: {
+            prefix: pfx, enabled: true,
+            hijack: true, visibility: true, rpki: true } });
+        } catch (e) { err(`watch: ${e.message}`); }
+      }
+      finish();
+    };
+    $("#wz-pfx")?.addEventListener("keydown", (e) => { if (e.key === "Enter") $("#wz-next").click(); });
+  };
+
+  paint();
 }
 
 /* ---------- help ---------- */
