@@ -74,8 +74,17 @@ struct Rates {
 
 struct SourceRt {
     status: SourceStatus,
+    /// Held only to keep the connector object alive; None when the
+    /// build failed (status row still shows the error).
     #[allow(dead_code)]
-    connector: SharedConnector,
+    connector: Option<SharedConnector>,
+}
+
+/// A running connector task plus the spec it was spawned from, so
+/// reload_sources can diff and only restart what actually changed.
+struct SourceTaskRt {
+    spec: SourceConfig,
+    handle: tokio::task::JoinHandle<()>,
 }
 
 pub struct Engine {
@@ -93,6 +102,15 @@ struct Inner {
     state: MonitorState,
     monitored_asns: DashSet<u32>,
     sources: DashMap<String, SourceRt>,
+    /// Running connector tasks keyed by source name (spawned from
+    /// effective_sources: TOML sources[] shadowed/extended by the
+    /// UI-managed `sources` table).
+    source_tasks: DashMap<String, SourceTaskRt>,
+    /// Sender half of the connector -> aggregator channel. Kept so
+    /// reload_sources can spawn connectors at runtime; the receiver
+    /// is taken by run() via event_rx.
+    event_tx: mpsc::Sender<SourceMsg>,
+    event_rx: Mutex<Option<mpsc::Receiver<SourceMsg>>>,
     counters: Counters,
     /// Rolling event stats: instantaneous per-second rates plus a
     /// ~60s count window and the last event timestamp. Per-second
@@ -183,6 +201,7 @@ impl Engine {
 
         let (broadcast, _) = broadcast::channel(BROADCAST_CHANNEL);
         let (prefix_tx, _) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, event_rx) = mpsc::channel::<SourceMsg>(EVENT_CHANNEL);
 
         let inner = Arc::new(Inner {
             cfg,
@@ -195,6 +214,9 @@ impl Engine {
             state,
             monitored_asns: asn_monitor_asns(&monitors),
             sources: DashMap::new(),
+            source_tasks: DashMap::new(),
+            event_tx,
+            event_rx: Mutex::new(Some(event_rx)),
             counters: Counters::default(),
             rates: Mutex::new(Rates::default()),
             vis_bad: DashMap::new(),
@@ -486,6 +508,166 @@ impl Engine {
         let list = self.inner.store.list_notifiers()?;
         self.inner.notifiers.reload(list).await;
         Ok(())
+    }
+
+    // ---------- sources ----------
+
+    /// Effective source set: TOML `sources[]` as the base layer, with
+    /// UI-managed `sources` table rows shadowing same-named entries
+    /// (full replace of kind/enabled/params) and adding new ones.
+    pub fn effective_sources(&self) -> Vec<SourceConfig> {
+        let mut map: std::collections::HashMap<String, SourceConfig> = self
+            .inner
+            .cfg
+            .sources
+            .iter()
+            .map(|s| (s.name.clone(), s.clone()))
+            .collect();
+        match self.inner.store.list_sources() {
+            Ok(rows) => {
+                for s in rows {
+                    map.insert(s.name.clone(), s);
+                }
+            }
+            Err(e) => warn!("source table read failed: {e}"),
+        }
+        let mut v: Vec<SourceConfig> = map.into_values().collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    /// Whether `name` came from the UI-managed table (shadows or
+    /// extends the TOML set).
+    pub fn source_is_db_managed(&self, name: &str) -> bool {
+        self.inner
+            .store
+            .get_source(name)
+            .map(|r| r.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Live status for one source, if it is running.
+    pub fn source_status(&self, name: &str) -> Option<SourceStatus> {
+        self.inner.sources.get(name).map(|e| e.status.clone())
+    }
+
+    /// Reconcile running connectors with the effective source set:
+    /// abort tasks that disappeared or whose spec changed, spawn the
+    /// rest. Called at startup and after every source CRUD write.
+    pub fn reload_sources(&self) {
+        let want: std::collections::HashMap<String, SourceConfig> = self
+            .effective_sources()
+            .into_iter()
+            .filter(|s| s.enabled)
+            .map(|s| (s.name.clone(), s))
+            .collect();
+
+        // Abort tasks that are gone or whose spec changed.
+        let running: Vec<String> = self
+            .inner
+            .source_tasks
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for name in running {
+            let keep = match (want.get(&name), self.inner.source_tasks.get(&name)) {
+                (Some(w), Some(t)) => {
+                    t.spec.kind == w.kind && t.spec.params == w.params && t.spec.enabled == w.enabled
+                }
+                _ => false,
+            };
+            if !keep {
+                if let Some((_, t)) = self.inner.source_tasks.remove(&name) {
+                    t.handle.abort();
+                }
+                self.inner.sources.remove(&name);
+                info!("source {name} stopped");
+            }
+        }
+
+        // Drop stale status rows for sources no longer wanted at all
+        // (e.g. failed builds that never produced a task).
+        let stale: Vec<String> = self
+            .inner
+            .sources
+            .iter()
+            .map(|e| e.key().clone())
+            .filter(|n| !want.contains_key(n))
+            .collect();
+        for n in stale {
+            self.inner.sources.remove(&n);
+        }
+
+        // Spawn anything wanted that isn't already running identically.
+        for (name, sc) in want {
+            let running_same = self
+                .inner
+                .source_tasks
+                .get(&name)
+                .map(|t| t.spec.kind == sc.kind && t.spec.params == sc.params && t.spec.enabled)
+                .unwrap_or(false);
+            if !running_same {
+                self.spawn_source(&sc);
+            }
+        }
+    }
+
+    /// Build + spawn one connector task and register its status row.
+    fn spawn_source(&self, sc: &SourceConfig) {
+        match xbgpmon_stream::build(&sc.name, &sc.kind, &sc.params) {
+            Ok(conn) => {
+                info!("starting source {} ({})", sc.name, sc.kind);
+                let tx2 = self.inner.event_tx.clone();
+                let prx = self.inner.prefix_tx.subscribe();
+                let name = sc.name.clone();
+                let conn2 = Arc::clone(&conn);
+                let handle = tokio::spawn(async move {
+                    if let Err(e) = conn2.run(tx2, Some(prx)).await {
+                        warn!("source {name} exited: {e:#}");
+                    }
+                });
+                self.inner.source_tasks.insert(
+                    sc.name.clone(),
+                    SourceTaskRt {
+                        spec: sc.clone(),
+                        handle,
+                    },
+                );
+                self.inner.sources.insert(
+                    sc.name.clone(),
+                    SourceRt {
+                        status: SourceStatus {
+                            name: sc.name.clone(),
+                            kind: sc.kind.clone(),
+                            connected: false,
+                            detail: Some("starting".into()),
+                            updates: 0,
+                            last_update_at: None,
+                        },
+                        connector: Some(conn),
+                    },
+                );
+            }
+            Err(e) => {
+                warn!("source {} ({}) failed to build: {e:#}", sc.name, sc.kind);
+                // Status row without a task: shows the failure in the
+                // UI and gets retried on the next reload.
+                self.inner.sources.insert(
+                    sc.name.clone(),
+                    SourceRt {
+                        status: SourceStatus {
+                            name: sc.name.clone(),
+                            kind: sc.kind.clone(),
+                            connected: false,
+                            detail: Some(format!("build failed: {e}")),
+                            updates: 0,
+                            last_update_at: None,
+                        },
+                        connector: None,
+                    },
+                );
+            }
+        }
     }
 
     async fn resolve_keys(&self, keys: Vec<String>) {
@@ -968,44 +1150,16 @@ impl Inner {
             }));
         }
 
-        // source aggregator: connectors -> process_event
+        // source aggregator: connectors -> process_event. The channel
+        // itself lives in Inner (event_tx/event_rx) so reload_sources
+        // can spawn connectors at runtime.
         {
-            let (tx, mut rx) = mpsc::channel::<SourceMsg>(EVENT_CHANNEL);
-            let prefix_rx = self.prefix_tx.subscribe();
-            for sc in self.cfg.sources.iter().filter(|s| s.enabled) {
-                match xbgpmon_stream::build(&sc.name, &sc.kind, &sc.params) {
-                    Ok(conn) => {
-                        info!("starting source {} ({})", sc.name, sc.kind);
-                        let tx2 = tx.clone();
-                        let prx = prefix_rx.clone();
-                        let name = sc.name.clone();
-                        let conn2 = Arc::clone(&conn);
-                        handles.push(tokio::spawn(async move {
-                            if let Err(e) = conn2.run(tx2, Some(prx)).await {
-                                warn!("source {name} exited: {e:#}");
-                            }
-                        }));
-                        self.sources.insert(
-                            sc.name.clone(),
-                            SourceRt {
-                                status: SourceStatus {
-                                    name: sc.name.clone(),
-                                    kind: sc.kind.clone(),
-                                    connected: false,
-                                    detail: Some("starting".into()),
-                                    updates: 0,
-                                    last_update_at: None,
-                                },
-                                connector: conn,
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        warn!("source {} ({}) failed to build: {e:#}", sc.name, sc.kind);
-                    }
-                }
-            }
-            drop(tx);
+            let mut rx = self
+                .event_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("engine event receiver already taken");
 
             let inner = Arc::clone(self);
             handles.push(tokio::spawn(async move {
@@ -1027,6 +1181,11 @@ impl Inner {
                 }
             }));
         }
+
+        // Spawn connectors for the effective source set (TOML +
+        // UI-managed DB rows). Runtime CRUD goes through
+        // reload_sources().
+        Engine { inner: Arc::clone(self) }.reload_sources();
 
         // IRR journal watcher: route-object change alerts for `irr`
         // watches. Cursor persists in kv so restarts resume cleanly.

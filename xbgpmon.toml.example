@@ -49,6 +49,9 @@ alert_retention_days = 30
 
 # ---- BGP data sources ----
 # Each source: name, kind, enabled, params.
+# NOTE: sources can also be added/edited/disabled entirely from the
+# dashboard (Settings -> BGP sources). DB-managed rows shadow
+# same-named entries here, so config stays a valid base layer.
 #
 # kind "ris_live": RIPE RIS Live websocket, real-time updates.
 #   params.url            websocket url (default wss://ris-live.ripe.net/v1/ws/)

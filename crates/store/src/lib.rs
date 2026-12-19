@@ -155,6 +155,18 @@ CREATE TABLE IF NOT EXISTS webhook_queue (
     delivered_at  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_wq_due ON webhook_queue(dead, next_attempt);
+
+-- UI-managed BGP sources. Rows shadow same-named entries from the
+-- TOML config's sources[] (full replace: kind/enabled/params); rows
+-- without a config counterpart are purely UI-managed.
+CREATE TABLE IF NOT EXISTS sources (
+    name       TEXT PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    params     TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 "#;
 
 impl Store {
@@ -489,6 +501,54 @@ impl Store {
     pub fn delete_notifier(&self, id: i64) -> Result<bool> {
         let c = self.lock();
         Ok(c.execute("DELETE FROM notifiers WHERE id=?1", params![id])? > 0)
+    }
+
+    // ---------- sources (UI-managed) ----------
+
+    fn source_row(r: &Row<'_>) -> rusqlite::Result<SourceConfig> {
+        let params_str: String = r.get(3)?;
+        Ok(SourceConfig {
+            name: r.get(0)?,
+            kind: r.get(1)?,
+            enabled: r.get::<_, i64>(2)? != 0,
+            params: serde_json::from_str(&params_str).unwrap_or(Value::Null),
+        })
+    }
+
+    pub fn list_sources(&self) -> Result<Vec<SourceConfig>> {
+        let c = self.lock();
+        let mut st = c.prepare("SELECT name,kind,enabled,params FROM sources ORDER BY name")?;
+        let rows = st.query_map([], Self::source_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_source(&self, name: &str) -> Result<Option<SourceConfig>> {
+        let c = self.lock();
+        c.query_row(
+            "SELECT name,kind,enabled,params FROM sources WHERE name=?1",
+            params![name],
+            Self::source_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Upsert by name (name is the natural key).
+    pub fn upsert_source(&self, s: &SourceConfig) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let c = self.lock();
+        let params_str = serde_json::to_string(&s.params)?;
+        c.execute(
+            "INSERT INTO sources(name,kind,enabled,params,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)
+             ON CONFLICT(name) DO UPDATE SET kind=?2,enabled=?3,params=?4,updated_at=?5",
+            params![s.name, s.kind, s.enabled as i64, params_str, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_source(&self, name: &str) -> Result<bool> {
+        let c = self.lock();
+        Ok(c.execute("DELETE FROM sources WHERE name=?1", params![name])? > 0)
     }
 
     // ---------- webhook delivery queue ----------

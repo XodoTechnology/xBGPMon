@@ -710,12 +710,13 @@ pages.lookup = async (main) => {
 /* ---------- settings ---------- */
 pages.settings = async (main) => {
   const isAdmin = state.user?.role === "admin";
-  const [stats, keys, layouts, notifiers, users] = await Promise.all([
+  const [stats, keys, layouts, notifiers, users, sources] = await Promise.all([
     api("/stats").catch(() => null),
     state.user ? api("/keys").catch(() => ({ keys: [] })) : Promise.resolve({ keys: [] }),
     api("/layouts").catch(() => ({ layouts: [] })),
     api("/notifiers").catch(() => []),
     isAdmin ? api("/users").catch(() => ({ users: [] })) : Promise.resolve({ users: [] }),
+    api("/source-configs").catch(() => []),
   ]);
   main.innerHTML = `
     <div class="grid cols-2">
@@ -728,6 +729,7 @@ pages.settings = async (main) => {
           <dt>last event</dt><dd>${stats?.last_event_at ? ago(stats.last_event_at) : "never"}</dd>
           <dt>sources</dt><dd>${(stats?.sources || []).map((s) => `${esc(s.name)}:${s.connected ? "up" : "down"}`).join(", ") || "-"}</dd>
         </dl></div>
+      <div class="card"><h3>BGP sources</h3><div id="sources"></div></div>
       <div class="card"><h3>Account</h3><div id="acct"></div></div>
       ${isAdmin ? `<div class="card"><h3>Users</h3><div id="users"></div></div>` : ""}
       <div class="card"><h3>Theme</h3>
@@ -963,6 +965,192 @@ pages.settings = async (main) => {
     nEl.innerHTML += `<div class="sub" style="margin-top:8px">log in to manage notifiers</div>`;
   }
 
+  // BGP sources (config-file sources[] + UI-managed rows; DB rows
+  // shadow same-named config entries)
+  const srcEl = $("#sources");
+  const SRC_KINDS = {
+    ris_live: [
+      { k: "url", label: "Websocket URL", ph: "wss://ris-live.ripe.net/v1/ws/", def: "wss://ris-live.ripe.net/v1/ws/" },
+      { k: "subscription_mode", label: "Subscription mode", type: "select", opts: ["prefixes", "all"], def: "prefixes" },
+      { k: "host", label: "Collector filter", ph: "rrc00 (empty = all)" },
+      { k: "moreSpecific", label: "More-specifics", type: "bool", def: true },
+    ],
+    irrd3_feed: [
+      { k: "base_url", label: "IRRd3 base URL", ph: "https://irrd3.net", def: "https://irrd3.net" },
+      { k: "interval_secs", label: "Poll interval (s)", type: "num", def: 300 },
+      { k: "max_prefixes", label: "Max prefixes", type: "num", def: 500 },
+    ],
+    mrt_dump: [
+      { k: "url", label: "MRT dump URL/path", ph: "https://.../bview.latest.gz or /path/file.gz" },
+      { k: "interval_secs", label: "Refetch (s)", type: "num", def: 21600 },
+      { k: "collector", label: "Collector label", ph: "rv (default: source name)" },
+      { k: "prefix", label: "Only this prefix", ph: "optional filter" },
+      { k: "source_asn", label: "Only this origin ASN", type: "num" },
+    ],
+    bgproutes_live: [
+      { k: "api_key", label: "API key", type: "password", secret: true, ph: "bgproutes.io -> API Key section" },
+      { k: "url", label: "Websocket URL", ph: "wss://websocket.bgproutes.io", def: "wss://websocket.bgproutes.io" },
+      { k: "live_manager_url", label: "Live manager URL", ph: "https://live-manager-api.bgproutes.io", def: "https://live-manager-api.bgproutes.io" },
+      { k: "subscription_mode", label: "Subscription mode", type: "select", opts: ["prefixes", "key"], def: "prefixes" },
+    ],
+  };
+  const SRC_KIND_HINTS = {
+    ris_live: "RIPE RIS Live websocket. 'prefixes' mode subscribes per watched prefix (~10k cap); 'all' streams the full table (needed for ASN monitors).",
+    irrd3_feed: "Polls an IRRd3 instance's observed-BGP API for watched prefixes. Snapshot-resolution coverage, complements live feeds.",
+    mrt_dump: "Periodic MRT TABLE_DUMP_V2 RIB snapshot (RouteViews/RIS archives). Full-table baseline, hours resolution.",
+    bgproutes_live: "bgproutes.io live stream (bgproutes/ris/routeviews VPs, BGP+BMP). API key from bgproutes.io; ~10 prefixes per key.",
+  };
+  const srcList = Array.isArray(sources) ? sources : [];
+  const statusDot = (st) => !st ? `<span class="sub">no status</span>`
+    : st.connected ? `<span style="color:var(--ok,#4ade80)">up</span>` : `<span style="color:var(--err,#f87171)">down</span>`;
+  srcEl.innerHTML = srcList.map((sc) => `
+    <div class="feed-item" style="display:flex;justify-content:space-between;align-items:center">
+      <span><b>${esc(sc.name)}</b> <span class="sub">${esc(sc.kind)}${sc.origin === "db" ? " · ui" : ""}${sc.status?.detail ? " · " + esc(sc.status.detail) : ""}</span><br>
+      <span class="sub">${statusDot(sc.status)}${sc.status ? ` ${sc.status.updates} msgs` : ""}${sc.status?.last_update_at ? ` · last ${ago(sc.status.last_update_at)}` : ""}</span></span>
+      <span>
+        <button class="ghost small" data-src-en="${esc(sc.name)}" data-en="${sc.enabled ? 0 : 1}">${sc.enabled ? "disable" : "enable"}</button>
+        <button class="ghost small" data-src-edit="${esc(sc.name)}">edit</button>
+        ${sc.origin === "db" ? `<button class="danger small" data-src-del="${esc(sc.name)}">del</button>` : ""}
+      </span></div>`).join("") || `<div class="sub">no sources configured</div>`;
+
+  // add/edit form (doubles as editor: pick a row's edit button to load it)
+  const formHtml = `
+    <div style="margin-top:10px;border-top:1px solid var(--border,#333);padding-top:10px" id="src-form-wrap">
+      <div class="form-row">
+        <div><label>Name</label><input id="sc-name" placeholder="bgpr" ${srcList.length ? "" : ""}></div>
+        <div><label>Kind</label><select id="sc-kind">${Object.keys(SRC_KINDS).map((k) => `<option value="${k}">${k}</option>`).join("")}</select></div>
+        <div><label>&nbsp;</label><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="sc-enabled" checked> enabled</label></div>
+      </div>
+      <div id="sc-params"></div>
+      <div class="sub" id="sc-hint" style="margin:4px 0 8px"></div>
+      <div style="margin-top:8px;display:flex;gap:8px">
+        <button class="ghost small" id="sc-save">+ Add source</button>
+        <button class="ghost small" id="sc-cancel" style="display:none">cancel edit</button>
+      </div>
+      <div class="sub" style="margin-top:6px">config-file sources can be edited here too (creates a UI override); delete only applies to UI-managed rows.</div>
+    </div>`;
+  if (state.user) srcEl.innerHTML += formHtml;
+  else srcEl.innerHTML += `<div class="sub" style="margin-top:8px">log in to manage sources</div>`;
+
+  let editingName = null;
+  const scParamsEl = $("#sc-params");
+  const scHintEl = $("#sc-hint");
+  const renderScParams = () => {
+    const kind = $("#sc-kind").value;
+    scHintEl.textContent = SRC_KIND_HINTS[kind] || "";
+    scParamsEl.innerHTML = (SRC_KINDS[kind] || []).map((f) => {
+      const id = `scp-${f.k}`;
+      if (f.type === "select") {
+        return `<div class="form-row"><div><label>${esc(f.label)}</label><select id="${id}">${f.opts.map((o) => `<option value="${o}"${o === f.def ? " selected" : ""}>${o}</option>`).join("")}</select></div></div>`;
+      }
+      if (f.type === "bool") {
+        return `<div class="form-row"><div><label>${esc(f.label)}</label><select id="${id}"><option value="true"${f.def !== false ? " selected" : ""}>true</option><option value="false"${f.def === false ? " selected" : ""}>false</option></select></div></div>`;
+      }
+      if (f.type === "num") {
+        return `<div class="form-row"><div><label>${esc(f.label)}</label><input id="${id}" type="number" placeholder="${f.def ?? ""}"></div></div>`;
+      }
+      if (f.type === "password") {
+        return `<div class="form-row"><div><label>${esc(f.label)}</label><input id="${id}" type="password" placeholder="${esc(f.ph || "")}" autocomplete="off"></div></div>`;
+      }
+      return `<div class="form-row"><div><label>${esc(f.label)}</label><input id="${id}" placeholder="${esc(f.ph || "")}"></div></div>`;
+    }).join("");
+  };
+  const collectScParams = () => {
+    const kind = $("#sc-kind").value;
+    const params = {};
+    for (const f of (SRC_KINDS[kind] || [])) {
+      const el = $(`#scp-${f.k}`);
+      if (!el) continue;
+      if (f.type === "select") { params[f.k] = el.value; continue; }
+      if (f.type === "bool") { params[f.k] = el.value === "true"; continue; }
+      if (f.type === "num") { const v = el.value.trim(); if (v !== "") params[f.k] = parseInt(v, 10); continue; }
+      const v = el.value.trim();
+      if (v === "") continue;
+      params[f.k] = v;
+    }
+    return params;
+  };
+  const loadScIntoForm = (sc) => {
+    editingName = sc.name;
+    $("#sc-name").value = sc.name;
+    $("#sc-name").disabled = true; // name is the key; delete+create to rename
+    $("#sc-kind").value = sc.kind;
+    $("#sc-enabled").checked = !!sc.enabled;
+    renderScParams();
+    for (const f of (SRC_KINDS[sc.kind] || [])) {
+      const el = $(`#scp-${f.k}`);
+      if (!el) continue;
+      const v = sc.params?.[f.k];
+      if (v === undefined || v === null) continue;
+      if (f.secret) { el.value = ""; el.placeholder = v === "********" ? "******** (saved -- leave blank to keep)" : "(set)"; continue; }
+      el.value = v;
+    }
+    $("#sc-save").textContent = "Save changes";
+    $("#sc-cancel").style.display = "";
+    scHintEl.textContent = `editing ${sc.name} (${sc.origin === "db" ? "ui-managed" : "config override"})`;
+  };
+  const resetScForm = () => {
+    editingName = null;
+    $("#sc-name").value = ""; $("#sc-name").disabled = false;
+    $("#sc-kind").value = "ris_live";
+    $("#sc-enabled").checked = true;
+    renderScParams();
+    $("#sc-save").textContent = "+ Add source";
+    $("#sc-cancel").style.display = "none";
+  };
+  if (state.user && scParamsEl) {
+    $("#sc-kind").onchange = renderScParams;
+    renderScParams();
+    $("#sc-cancel").onclick = resetScForm;
+    $("#sc-save").onclick = async () => {
+      try {
+        const name = editingName || $("#sc-name").value.trim();
+        if (!name) { toast("name required", true); return; }
+        const kind = $("#sc-kind").value;
+        const params = collectScParams();
+        // keep stored secrets when the field was left blank/masked
+        if (editingName) {
+          const cur = srcList.find((x) => x.name === editingName);
+          for (const f of (SRC_KINDS[kind] || [])) {
+            if (!f.secret) continue;
+            const pv = cur?.params?.[f.k];
+            if (pv === "********" && (params[f.k] === undefined || params[f.k] === "")) params[f.k] = "********";
+          }
+        }
+        const body = { kind, enabled: $("#sc-enabled").checked, params };
+        if (editingName) {
+          await api(`/source-configs/${encodeURIComponent(editingName)}`, { method: "PUT", body });
+          toast("source updated");
+        } else {
+          await api("/source-configs", { method: "POST", body: { name, ...body } });
+          toast("source added");
+        }
+        route();
+      } catch (e) { toast(e.message, true); }
+    };
+    $$("#sources [data-src-en]").forEach((b) => (b.onclick = async () => {
+      const name = b.dataset.srcEn;
+      const cur = srcList.find((x) => x.name === name);
+      if (!cur) return;
+      const params = { ...(cur.params || {}) };
+      // masked secrets round-trip as MASK -> server keeps stored value
+      try {
+        await api(`/source-configs/${encodeURIComponent(name)}`, { method: "PUT", body: {
+          kind: cur.kind, enabled: b.dataset.en === "1", params } });
+        route();
+      } catch (e) { toast(e.message, true); }
+    }));
+    $$("#sources [data-src-edit]").forEach((b) => (b.onclick = () => {
+      const cur = srcList.find((x) => x.name === b.dataset.srcEdit);
+      if (cur) loadScIntoForm(cur);
+    }));
+    $$("#sources [data-src-del]").forEach((b) => (b.onclick = async () => {
+      if (!confirm(`Delete UI-managed source "${b.dataset.srcDel}"?`)) return;
+      await api(`/source-configs/${encodeURIComponent(b.dataset.srcDel)}`, { method: "DELETE" }).catch((e) => toast(e.message, true));
+      route();
+    }));
+  }
+
   // layouts
   const lEl = $("#layouts");
   lEl.innerHTML = (layouts.layouts || []).map(([name, data]) =>
@@ -1040,8 +1228,8 @@ pages.help = async (main) => {
   main.innerHTML = `
     <div class="card" style="margin-bottom:14px"><h3>How it fits together</h3>
       <div class="grid cols-2">
-        <div><b>Sources</b> <span class="sub">-- BGP data feeds (config file)</span><br>
-          <span class="sub">RIS Live websocket for real-time updates, irrd3.net feed for periodic observed-BGP polls, optional MRT dumps for full-table baselines.</span></div>
+        <div><b>Sources</b> <span class="sub">-- BGP data feeds</span><br>
+          <span class="sub">RIS Live websocket for real-time updates, irrd3.net feed for periodic observed-BGP polls, optional MRT dumps for full-table baselines, bgproutes.io for a second live vantage-point mix. Manage them under Settings &rarr; BGP sources (no config-file edits needed; entries there shadow same-named config sources).</span></div>
         <div><b>Watches</b> <span class="sub">-- per-prefix checks you enable per watch</span><br>
           <span class="sub">Each watch is a prefix + expected ASN + a set of check flags. Alerts fire when a check trips.</span></div>
         <div><b>Monitors</b> <span class="sub">-- global periodic checks &amp; thresholds</span><br>
@@ -1096,7 +1284,8 @@ pages.help = async (main) => {
     ${sec("Auth & roles", `<div class="sub"><b>admin</b> can do everything incl. user management. <b>user</b> (read-only) can view all pages and change their own password / manage their own API keys, but cannot mutate watches, monitors, notifiers or other users. <b>require_auth</b> in the config gates every route incl. GETs; without it reads are open and only writes need login. API keys (Settings) work as Bearer tokens for scripts.</div>`)}
 
     ${sec("Config file quick reference", `<div class="mono sub" style="font-size:12px;line-height:1.7">
-sources[] kinds: <b>ris_live</b> (params: url, subscription_mode=prefixes|all, collector host, moreSpecific passthrough),
+sources[] kinds (also manageable in Settings &rarr; BGP sources, no config edit needed):
+<b>ris_live</b> (params: url, subscription_mode=prefixes|all, host, moreSpecific passthrough),
 <b>irrd3_feed</b> (params: base_url, interval_secs, max_prefixes), <b>mrt_dump</b> (TABLE_DUMP_V2 snapshots),
 <b>bgproutes_live</b> (params: api_key or BGP_API_KEY env, subscription_mode=prefixes|key; ~10 prefixes per key).<br>
 Key options: <b>rtr_addr</b> + <b>rtr_addrs</b> (RFC 8210 ROA/ASPA sync, per-source serials), <b>irrd3_url</b>,

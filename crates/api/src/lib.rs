@@ -67,6 +67,15 @@ pub fn router(state: AppState) -> Router {
                 .put(handlers::update_notifier)
                 .delete(handlers::delete_notifier),
         )
+        // UI-managed BGP sources (shadow/extend config sources[])
+        .route(
+            "/source-configs",
+            get(handlers::list_source_configs).post(handlers::create_source_config),
+        )
+        .route(
+            "/source-configs/{name}",
+            put(handlers::update_source_config).delete(handlers::delete_source_config),
+        )
         // alerts
         .route("/alerts", get(handlers::list_alerts))
         .route("/alerts/counts", get(handlers::alert_counts))

@@ -32,6 +32,20 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   Snapshot{Begin,End}. Connectors: `ris_live` (RIPE RIS Live WS),
   `mrt_dump` (TABLE_DUMP_V2), `irrd3_feed` (/api/bgp/prefix poller),
   `bgproutes_live` (bgproutes.io WS, API-key auth).
+- **UI-managed sources**: `sources` table (name PK, kind, enabled,
+  params JSON) + `/api/source-configs` CRUD (Settings > BGP sources).
+  `Engine::effective_sources()` merges TOML `sources[]` (base) with DB
+  rows -- a DB row with the same name fully shadows the config entry
+  (kind/enabled/params replace); DELETE only removes DB rows (config
+  sources 404 with a hint to PUT enabled=false instead). Secret-looking
+  params (key|secret|token|pass in the name) are masked as `********`
+  in GET responses; sending the sentinel back on PUT restores the
+  stored value (unmask_params). `Engine::reload_sources()` reconciles
+  running connector tasks against the effective set -- aborts removed/
+  changed specs, spawns new ones; spec equality = kind+params+enabled.
+  Failed builds leave a status row ("build failed: ...") and retry on
+  the next reload. Connector event channel lives in Inner
+  (event_tx/event_rx taken by start_tasks) so runtime spawns work.
 - `crates/enrich` -- `IrrdClient` (HTTP API+cache), `RtrClient`
   (RFC 8210 vs irrd3.net:3323), `RoaSet` (ROV trie + ASPA).
 - `crates/engine` -- watch trie, RIB (per source/collector/prefix peer

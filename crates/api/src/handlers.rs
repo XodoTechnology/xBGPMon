@@ -4,7 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use xbgpmon_core::*;
@@ -596,6 +596,204 @@ pub async fn delete_notifier(State(s): State<AppState>, Path(id): Path<i64>) -> 
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => not_found("notifier"),
+        Err(e) => err(e),
+    }
+}
+
+// ---------- source configs (UI-managed BGP sources) ----------
+
+/// Sentinel substituted for secret-looking param values on reads;
+/// sending it back on write keeps the stored value.
+const MASK: &str = "********";
+
+fn is_secret_key(k: &str) -> bool {
+    let k = k.to_lowercase();
+    k.contains("key") || k.contains("secret") || k.contains("token") || k.contains("pass")
+}
+
+/// Mask secret-looking top-level param values for API responses.
+fn mask_params(params: &Value) -> Value {
+    match params {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(
+                    k.clone(),
+                    if is_secret_key(k) && v.is_string() {
+                        Value::String(MASK.into())
+                    } else {
+                        v.clone()
+                    },
+                );
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Restore MASK sentinels from `old` (the currently effective params)
+/// into `new`. Returns true if any masked value was restored.
+fn unmask_params(new: &mut Value, old: &Value) -> bool {
+    let (Some(n), Some(o)) = (new.as_object_mut(), old.as_object()) else {
+        return false;
+    };
+    let mut restored = false;
+    for (k, v) in n.iter_mut() {
+        if is_secret_key(k)
+            && v.as_str() == Some(MASK)
+            && o.get(k).map(|x| !x.is_null()).unwrap_or(false)
+        {
+            *v = o.get(k).cloned().unwrap();
+            restored = true;
+        }
+    }
+    restored
+}
+
+#[derive(Serialize)]
+struct SourceView {
+    name: String,
+    kind: String,
+    enabled: bool,
+    /// Secret-looking values masked; send MASK back to keep stored.
+    params: Value,
+    /// "db" = UI-managed row (shadows config if same-named),
+    /// "config" = TOML sources[] only.
+    origin: &'static str,
+    status: Option<SourceStatus>,
+}
+
+fn source_view(s: &AppState, sc: &SourceConfig, db_names: &HashSet<String>) -> SourceView {
+    SourceView {
+        name: sc.name.clone(),
+        kind: sc.kind.clone(),
+        enabled: sc.enabled,
+        params: mask_params(&sc.params),
+        origin: if db_names.contains(&sc.name) { "db" } else { "config" },
+        status: s.engine.source_status(&sc.name),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SourceBody {
+    pub name: Option<String>,
+    pub kind: String,
+    pub enabled: Option<bool>,
+    pub params: Option<Value>,
+}
+
+fn valid_source_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+pub async fn list_source_configs(State(s): State<AppState>) -> Response {
+    let db_names: HashSet<String> = match s.store.list_sources() {
+        Ok(v) => v.iter().map(|x| x.name.clone()).collect(),
+        Err(e) => return err(e),
+    };
+    let views: Vec<SourceView> = s
+        .engine
+        .effective_sources()
+        .iter()
+        .map(|sc| source_view(&s, sc, &db_names))
+        .collect();
+    Json(views).into_response()
+}
+
+pub async fn create_source_config(
+    State(s): State<AppState>,
+    Json(b): Json<SourceBody>,
+) -> Response {
+    let name = match b.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => n.to_string(),
+        None => return bad_request("name is required"),
+    };
+    if !valid_source_name(&name) {
+        return bad_request("name must be 1-64 chars of [a-zA-Z0-9_-]");
+    }
+    let params = b.params.unwrap_or_else(|| json!({}));
+    // No stored value exists yet, so a MASK sentinel would be stored
+    // literally -- reject it.
+    if params.to_string().contains(MASK) {
+        return bad_request("secret fields cannot use the mask placeholder on create");
+    }
+    let sc = SourceConfig {
+        name: name.clone(),
+        kind: b.kind,
+        enabled: b.enabled.unwrap_or(true),
+        params,
+    };
+    // Eager build catches unknown kinds/param shape before persisting.
+    if let Err(e) = xbgpmon_stream::build(&sc.name, &sc.kind, &sc.params) {
+        return bad_request(&format!("invalid source: {e}"));
+    }
+    if let Err(e) = s.store.upsert_source(&sc) {
+        return err(e);
+    }
+    s.engine.reload_sources();
+    let db_names: HashSet<String> = [name.clone()].into_iter().collect();
+    (StatusCode::CREATED, Json(source_view(&s, &sc, &db_names))).into_response()
+}
+
+pub async fn update_source_config(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(b): Json<SourceBody>,
+) -> Response {
+    if !valid_source_name(&name) {
+        return bad_request("invalid source name");
+    }
+    // Old effective params for MASK restore: DB row wins over config.
+    let old_params = match s.store.get_source(&name) {
+        Ok(Some(row)) => row.params,
+        _ => s
+            .engine
+            .effective_sources()
+            .into_iter()
+            .find(|x| x.name == name)
+            .map(|x| x.params)
+            .unwrap_or_else(|| json!({})),
+    };
+    let mut params = b.params.unwrap_or_else(|| json!({}));
+    unmask_params(&mut params, &old_params);
+    let sc = SourceConfig {
+        name: name.clone(),
+        kind: b.kind,
+        enabled: b.enabled.unwrap_or(true),
+        params,
+    };
+    if let Err(e) = xbgpmon_stream::build(&sc.name, &sc.kind, &sc.params) {
+        return bad_request(&format!("invalid source: {e}"));
+    }
+    if let Err(e) = s.store.upsert_source(&sc) {
+        return err(e);
+    }
+    s.engine.reload_sources();
+    let db_names: HashSet<String> = [name.clone()].into_iter().collect();
+    Json(source_view(&s, &sc, &db_names)).into_response()
+}
+
+pub async fn delete_source_config(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    match s.store.delete_source(&name) {
+        Ok(true) => {
+            s.engine.reload_sources();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        // Config-only sources have no DB row: they can't be deleted,
+        // only shadowed with enabled=false via PUT.
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no UI-managed source by that name (config-file sources can be disabled via PUT enabled=false)"})),
+        )
+            .into_response(),
         Err(e) => err(e),
     }
 }

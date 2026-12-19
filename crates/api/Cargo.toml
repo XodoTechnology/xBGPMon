@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 xbgpmon-core.workspace = true
 xbgpmon-store.workspace = true
+xbgpmon-stream.workspace = true
 xbgpmon-engine.workspace = true
 xbgpmon-enrich.workspace = true
 xbgpmon-pfx.workspace = true
