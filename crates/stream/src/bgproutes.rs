@@ -197,8 +197,10 @@ impl BgproutesLive {
         let mode = self.subscription_mode();
         let mut associated: HashSet<String> = HashSet::new();
         if mode == "prefixes" {
-            if let Some(rx) = prefix_rx.as_ref() {
-                let list = rx.borrow().clone();
+            if let Some(rx) = prefix_rx.as_mut() {
+                // borrow_and_update marks the value seen so the
+                // select-loop changed() doesn't wakeup spuriously.
+                let list = rx.borrow_and_update().clone();
                 if !list.is_empty() {
                     self.push_prefixes(&client, &list).await;
                     associated = list.iter().cloned().collect();
@@ -249,8 +251,10 @@ impl BgproutesLive {
                     }
                 } => {
                     if ch.is_some() {
+                        debug!("{}: prefix feed wakeup", self.name);
                         if let Some(rx) = prefix_rx.as_ref() {
                             let list = rx.borrow().clone();
+                            debug!("{}: feed now has {} prefixes", self.name, list.len());
                             let want: HashSet<String> = list.iter().cloned().collect();
                             if want != associated {
                                 self.push_prefixes(&client, &list).await;
