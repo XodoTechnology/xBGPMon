@@ -15,7 +15,7 @@ use crate::monitors::{MonCtx, MonitorState};
 use crate::rib::Rib;
 use crate::trie::WatchTrie;
 use dashmap::{DashMap, DashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -78,6 +78,10 @@ struct SourceRt {
     /// build failed (status row still shows the error).
     #[allow(dead_code)]
     connector: Option<SharedConnector>,
+    /// Unix ts when the source first reported disconnected (or its
+    /// task was found dead); 0 = healthy. Drives stale-source RIB
+    /// expiry -- see stale_source_sweep.
+    bad_since: i64,
 }
 
 /// A running connector task plus the spec it was spawned from, so
@@ -106,6 +110,15 @@ struct Inner {
     /// effective_sources: TOML sources[] shadowed/extended by the
     /// UI-managed `sources` table).
     source_tasks: DashMap<String, SourceTaskRt>,
+    /// Sources whose stale RIB state was already expired this bad
+    /// period; cleared when the source reports healthy again.
+    expired_sources: DashSet<String>,
+    /// Last auto-respawn attempt per source (epoch secs); enforces
+    /// the source_respawn_secs cooldown. See stale_source_sweep.
+    respawn_at: DashMap<String, i64>,
+    /// Rotation cursor for post_snapshot_sweep so each pass covers a
+    /// different slice of a huge tracked set.
+    post_snap_cursor: AtomicUsize,
     /// Sender half of the connector -> aggregator channel. Kept so
     /// reload_sources can spawn connectors at runtime; the receiver
     /// is taken by run() via event_rx.
@@ -215,6 +228,9 @@ impl Engine {
             monitored_asns: asn_monitor_asns(&monitors),
             sources: DashMap::new(),
             source_tasks: DashMap::new(),
+            expired_sources: DashSet::new(),
+            respawn_at: DashMap::new(),
+            post_snap_cursor: AtomicUsize::new(0),
             event_tx,
             event_rx: Mutex::new(Some(event_rx)),
             counters: Counters::default(),
@@ -328,7 +344,11 @@ impl Engine {
         let old = self.inner.watches.get(&id).map(|e| e.value().clone());
         if let Some(old) = &old {
             if let Some(p) = old.pfx {
-                if Some(p) != w.pfx {
+                // Remove the trie entry when the watch is being
+                // disabled OR its prefix changed; keeping it for a
+                // disabled watch would leave a stale entry that
+                // blocks maybe_untrack and keeps RIB state alive.
+                if !w.enabled || Some(p) != w.pfx {
                     self.inner.trie.write().await.remove(&p, id);
                 }
             }
@@ -443,7 +463,10 @@ impl Engine {
         let _ = self.inner.prefix_tx.send(Arc::new(v));
     }
 
-    async fn raise(&self, mut a: Alert) {
+    /// Persist + broadcast one alert. Returns false when the store
+    /// write failed (the alert is dropped); callers that gate
+    /// one-shot state on successful delivery use that signal.
+    async fn raise(&self, mut a: Alert) -> bool {
         if a.group.is_none() {
             a.group = Some(self.inner.cfg.default_group.clone());
         }
@@ -451,16 +474,29 @@ impl Engine {
             Ok(x) => x,
             Err(e) => {
                 warn!("alert persist failed: {e}");
-                return;
+                return false;
             }
         };
         a = stored;
 
+        // newprefix one-shot markers commit only after the alert row
+        // persisted: marking fired_once inside on_event would lose
+        // the alert permanently on a store error.
+        if a.kind == "newprefix" {
+            if let Some(key) = a.dedup_key.strip_prefix("newprefix:") {
+                self.inner.state.fired_once.insert(
+                    key.to_string(),
+                    chrono::Utc::now().timestamp(),
+                );
+            }
+        }
+
         // A silenced alert stays quiet: no UI broadcast, no webhook.
         // The row still bumps (count/last_seen) so the condition's
-        // activity is recorded.
+        // activity is recorded. Persistence already succeeded, so
+        // one-shot markers above stay committed.
         if Self::is_silenced(&a) {
-            return;
+            return true;
         }
 
         // fade-off: suppress repeat broadcasts for the same condition
@@ -476,7 +512,7 @@ impl Engine {
             .unwrap_or(false);
         self.inner.state.last_fired.insert(key, now);
         if suppressed {
-            return;
+            return true;
         }
         let _ = self.inner.broadcast.send(LiveEvent::Alert(Box::new(a.clone())));
         self.inner.notifiers.dispatch(
@@ -487,6 +523,7 @@ impl Engine {
                 notify::NotifyEvent::Open
             },
         );
+        true
     }
 
     /// Dispatch a Resolved notification for each transitioned alert id.
@@ -521,12 +558,25 @@ impl Engine {
             .cfg
             .sources
             .iter()
+            .filter(|s| {
+                // TOML sources bypass the API-side name check; drop
+                // unsafe names here too (they'd land in metric
+                // labels and internal maps).
+                if xbgpmon_core::valid_source_name(&s.name) {
+                    true
+                } else {
+                    warn!("ignoring config source with invalid name {:?}", s.name);
+                    false
+                }
+            })
             .map(|s| (s.name.clone(), s.clone()))
             .collect();
         match self.inner.store.list_sources() {
             Ok(rows) => {
                 for s in rows {
-                    map.insert(s.name.clone(), s);
+                    if xbgpmon_core::valid_source_name(&s.name) {
+                        map.insert(s.name.clone(), s);
+                    }
                 }
             }
             Err(e) => warn!("source table read failed: {e}"),
@@ -581,6 +631,12 @@ impl Engine {
                     t.handle.abort();
                 }
                 self.inner.sources.remove(&name);
+                self.inner.expired_sources.remove(&name);
+                self.inner.respawn_at.remove(&name);
+                // A removed/disabled source's observed paths are
+                // stale by definition; don't let them linger as
+                // ghosts in peer counts.
+                self.inner.rib.clear_source(&name);
                 info!("source {name} stopped");
             }
         }
@@ -596,6 +652,9 @@ impl Engine {
             .collect();
         for n in stale {
             self.inner.sources.remove(&n);
+            self.inner.expired_sources.remove(&n);
+            self.inner.respawn_at.remove(&n);
+            self.inner.rib.clear_source(&n);
         }
 
         // Spawn anything wanted that isn't already running identically.
@@ -620,11 +679,31 @@ impl Engine {
                 let tx2 = self.inner.event_tx.clone();
                 let prx = self.inner.prefix_tx.subscribe();
                 let name = sc.name.clone();
+                let kind = sc.kind.clone();
                 let conn2 = Arc::clone(&conn);
                 let handle = tokio::spawn(async move {
-                    if let Err(e) = conn2.run(tx2, Some(prx)).await {
-                        warn!("source {name} exited: {e:#}");
-                    }
+                    let res = conn2.run(tx2.clone(), Some(prx)).await;
+                    // Terminal status: without it a source that exits
+                    // (bad params, interval=0, panic-free error) keeps
+                    // its last state forever and stale_source_sweep
+                    // can't tell it died.
+                    let detail = match &res {
+                        Ok(()) => "exited".to_string(),
+                        Err(e) => {
+                            warn!("source {name} exited: {e:#}");
+                            format!("exited: {e:#}")
+                        }
+                    };
+                    let _ = tx2
+                        .send(SourceMsg::Status(SourceStatus {
+                            name: name.clone(),
+                            kind,
+                            connected: false,
+                            detail: Some(detail),
+                            updates: 0,
+                            last_update_at: None,
+                        }))
+                        .await;
                 });
                 self.inner.source_tasks.insert(
                     sc.name.clone(),
@@ -645,8 +724,10 @@ impl Engine {
                             last_update_at: None,
                         },
                         connector: Some(conn),
+                        bad_since: 0,
                     },
                 );
+                self.inner.expired_sources.remove(&sc.name);
             }
             Err(e) => {
                 warn!("source {} ({}) failed to build: {e:#}", sc.name, sc.kind);
@@ -664,6 +745,7 @@ impl Engine {
                             last_update_at: None,
                         },
                         connector: None,
+                        bad_since: 0,
                     },
                 );
             }
@@ -758,9 +840,25 @@ impl Engine {
     /// already ran per-event; their dedup/baseline state makes re-runs
     /// idempotent.
     async fn post_snapshot_sweep(&self) {
-        let prefixes = self.inner.rib.tracked_vec();
+        let mut prefixes = self.inner.rib.tracked_vec();
         if prefixes.is_empty() {
             return;
+        }
+        // Bound each pass: a 0.0.0.0/0 watch on a full-table feed can
+        // track ~1M prefixes, and each one costs a trie lookup plus
+        // origin_paths + on_event per origin. The cursor rotates the
+        // start offset so successive snapshots eventually cover the
+        // whole set instead of re-scanning the same head forever.
+        let cap = self.inner.cfg.post_snapshot_sweep_max.max(1);
+        let n = prefixes.len();
+        if n > cap {
+            let start = self
+                .inner
+                .post_snap_cursor
+                .fetch_add(cap, Ordering::Relaxed)
+                % n;
+            prefixes.rotate_left(start);
+            prefixes.truncate(cap);
         }
         let syncing = self.inner.rib.syncing_sources();
         let roas = self.inner.roas.read().await;
@@ -964,6 +1062,102 @@ impl Engine {
         }
     }
 
+    /// Expire RIB state for sources that have been disconnected (or
+    /// whose connector task died) beyond cfg.source_stale_secs.
+    ///
+    /// Event-driven feeds only emit on change, so a per-path TTL
+    /// would expire legitimately stable routes -- staleness is a
+    /// property of the observing source. A source marked bad for
+    /// longer than the horizon has its slots wiped once; the
+    /// expired_sources set prevents re-clearing every pass, and a
+    /// healthy status/event clears both marks so a later bad period
+    /// can expire again.
+    async fn stale_source_sweep(&self) {
+        let stale = self.inner.cfg.source_stale_secs;
+        let now = chrono::Utc::now().timestamp();
+        if stale > 0 {
+            let horizon = now - stale as i64;
+            // A finished connector task is dead even if its last status
+            // claimed connected (panic/exit sends no further Status).
+            let dead: Vec<String> = self
+                .inner
+                .source_tasks
+                .iter()
+                .filter(|e| e.value().handle.is_finished())
+                .map(|e| e.key().clone())
+                .collect();
+            for name in dead {
+                if let Some(mut e) = self.inner.sources.get_mut(&name) {
+                    if e.bad_since == 0 {
+                        e.bad_since = now;
+                    }
+                }
+            }
+            let mut cleared = 0usize;
+            for e in self.inner.sources.iter() {
+                let name = e.key();
+                if e.value().bad_since != 0
+                    && e.value().bad_since <= horizon
+                    && !self.inner.expired_sources.contains(name.as_str())
+                {
+                    self.inner.expired_sources.insert(name.to_string());
+                    self.inner.rib.clear_source(name);
+                    cleared += 1;
+                }
+            }
+            if cleared > 0 {
+                info!("expired RIB state for {cleared} stale source(s)");
+            }
+        }
+
+        // Auto-respawn connectors that died or failed to build, at
+        // most once per source_respawn_secs. Without this a crashed
+        // task or a transient build failure stays dead until the
+        // next reload_sources (i.e. forever for config-only setups).
+        let respawn_secs = self.inner.cfg.source_respawn_secs;
+        if respawn_secs > 0 {
+            let want: std::collections::HashMap<String, SourceConfig> = self
+                .effective_sources()
+                .into_iter()
+                .filter(|s| s.enabled)
+                .map(|s| (s.name.clone(), s))
+                .collect();
+            let mut candidates: Vec<String> = Vec::new();
+            // finished connector tasks
+            for e in self.inner.source_tasks.iter() {
+                if e.value().handle.is_finished() {
+                    candidates.push(e.key().clone());
+                }
+            }
+            // build failures: a status row exists but no task was
+            // ever spawned for it
+            for e in self.inner.sources.iter() {
+                let n = e.key();
+                if !self.inner.source_tasks.contains_key(n) && want.contains_key(n) {
+                    candidates.push(n.clone());
+                }
+            }
+            candidates.sort();
+            candidates.dedup();
+            for name in candidates {
+                let Some(sc) = want.get(&name) else { continue };
+                let last = self.inner.respawn_at.get(&name).map(|t| *t).unwrap_or(0);
+                if now - last < respawn_secs as i64 {
+                    continue;
+                }
+                self.inner.respawn_at.insert(name.clone(), now);
+                info!("auto-respawning source {name}");
+                // Drop the dead task entry/status row so spawn_source
+                // registers a clean one.
+                if let Some((_, t)) = self.inner.source_tasks.remove(&name) {
+                    t.handle.abort();
+                }
+                self.inner.sources.remove(&name);
+                self.spawn_source(sc);
+            }
+        }
+    }
+
     /// Per-prefix observed state for the UI detail view.
     pub async fn prefix_state(&self, prefix: &str) -> Option<serde_json::Value> {
         let p = Prefix::parse(prefix)?;
@@ -1012,10 +1206,8 @@ impl Inner {
                 let mut last_resolve = Instant::now() - Duration::from_secs(3600);
                 let mut last_roa = Instant::now() - Duration::from_secs(3600);
                 let mut last_notify = Instant::now() - Duration::from_secs(3600);
-                let mut last_irr = Instant::now() - Duration::from_secs(3600);
-                let mut last_setmem = Instant::now() - Duration::from_secs(3600);
                 let mut last_notifiers = Instant::now() - Duration::from_secs(120);
-                let mut last_webhooks = Instant::now() - Duration::from_secs(3600);
+                let mut last_stale = Instant::now() - Duration::from_secs(3600);
                 let mut last_roa_snap = Instant::now() - Duration::from_secs(3600);
                 let mut last_purge = Instant::now() - Duration::from_secs(3600);
                 let mut stat_ticks = 0u64;
@@ -1066,32 +1258,18 @@ impl Inner {
                         last_notify = Instant::now();
                         Engine { inner: Arc::clone(&inner) }.notify_sweep().await;
                     }
-                    if last_irr.elapsed() >= Duration::from_secs(60) {
-                        last_irr = Instant::now();
-                        Engine { inner: Arc::clone(&inner) }.irr_sweep().await;
-                    }
-                    let setmem_interval = inner
-                        .state
-                        .params
-                        .try_read()
-                        .map(|p| p.setmem_interval_secs)
-                        .unwrap_or(900);
-                    if last_setmem.elapsed() >= Duration::from_secs(setmem_interval) {
-                        last_setmem = Instant::now();
-                        Engine { inner: Arc::clone(&inner) }.setmem_sweep().await;
-                    }
+                    // irr_sweep / setmem_sweep / webhook drain run on
+                    // their own tasks below: they do blocking HTTP and
+                    // a hanging upstream must not stall this ticker.
                     if last_notifiers.elapsed() >= Duration::from_secs(60) {
                         last_notifiers = Instant::now();
                         let _ = Engine { inner: Arc::clone(&inner) }
                             .reload_notifiers()
                             .await;
                     }
-                    if last_webhooks.elapsed() >= Duration::from_secs(30) {
-                        last_webhooks = Instant::now();
-                        let n = inner.notifiers.drain_queue().await;
-                        if n > 0 {
-                            info!("webhook queue: delivered {n} retry(s)");
-                        }
+                    if last_stale.elapsed() >= Duration::from_secs(60) {
+                        last_stale = Instant::now();
+                        Engine { inner: Arc::clone(&inner) }.stale_source_sweep().await;
                     }
                     if last_purge.elapsed() >= Duration::from_secs(3600) {
                         last_purge = Instant::now();
@@ -1166,11 +1344,31 @@ impl Inner {
                 while let Some(msg) = rx.recv().await {
                     match msg {
                         SourceMsg::Event(ev) => {
+                            // An event proves the source is alive even
+                            // if its last Status claimed disconnected.
+                            if inner
+                                .sources
+                                .get(&ev.source)
+                                .map(|e| e.bad_since != 0)
+                                .unwrap_or(false)
+                            {
+                                if let Some(mut e) = inner.sources.get_mut(&ev.source) {
+                                    e.bad_since = 0;
+                                }
+                                inner.expired_sources.remove(&ev.source);
+                            }
                             Engine { inner: Arc::clone(&inner) }.process_event(&ev).await;
                         }
                         SourceMsg::Status(s) => {
                             if let Some(mut e) = inner.sources.get_mut(&s.name) {
                                 e.status = s.clone();
+                                let now = chrono::Utc::now().timestamp();
+                                if s.connected {
+                                    e.bad_since = 0;
+                                    inner.expired_sources.remove(&s.name);
+                                } else if e.bad_since == 0 {
+                                    e.bad_since = now;
+                                }
                             }
                             let _ = inner.broadcast.send(LiveEvent::Source(s));
                         }
@@ -1193,6 +1391,57 @@ impl Inner {
             let inner = Arc::clone(self);
             handles.push(tokio::spawn(async move {
                 irrwatch::run(inner).await;
+            }));
+        }
+
+        // IRR asn-coverage sweep on its own task: up to 100 sequential
+        // HTTP lookups per pass; on the 1s ticker a hanging irrd3
+        // would stall stats, visibility/resolve sweeps and webhook
+        // drains for tens of minutes.
+        {
+            let inner = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                loop {
+                    Engine { inner: Arc::clone(&inner) }.irr_sweep().await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            }));
+        }
+
+        // IRR set-membership sweep on its own task, cadence from the
+        // merged monitor params (re-read each pass so param edits
+        // apply without a restart).
+        {
+            let inner = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                loop {
+                    Engine { inner: Arc::clone(&inner) }.setmem_sweep().await;
+                    let interval = inner
+                        .state
+                        .params
+                        .read()
+                        .await
+                        .setmem_interval_secs
+                        .max(60);
+                    tokio::time::sleep(Duration::from_secs(interval)).await;
+                }
+            }));
+        }
+
+        // Webhook retry drain on its own task: deliveries do HTTP POSTs
+        // (bounded concurrency + 10s timeout each) and must not stall
+        // the ticker either. Drains immediately like the old ticker
+        // (last_webhooks started elapsed), then every 30s.
+        {
+            let inner = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                loop {
+                    let n = inner.notifiers.drain_queue().await;
+                    if n > 0 {
+                        info!("webhook queue: delivered {n} retry(s)");
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
             }));
         }
 

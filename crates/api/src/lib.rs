@@ -4,7 +4,7 @@ pub mod auth;
 pub mod handlers;
 pub mod ws;
 
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
@@ -25,6 +25,8 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub irrd: IrrdClient,
     pub cfg: Config,
+    /// Failed-login throttle state (in-memory, per IP+username).
+    pub login_guard: auth::LoginGuard,
 }
 
 /// Build the full axum router.
@@ -132,29 +134,108 @@ pub fn router(state: AppState) -> Router {
     let ui_dir = state.cfg.ui_dir.clone();
     let index = format!("{ui_dir}/index.html");
 
-    Router::new()
+    // Validate custom header names once at startup so a typo doesn't
+    // silently drop a header on every request.
+    for name in state.cfg.custom_headers.keys() {
+        if axum::http::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            tracing::warn!("custom_headers: invalid header name {name:?} ignored");
+        }
+    }
+
+    let mut app = Router::new()
         .nest("/api", api)
         .fallback_service(
             ServeDir::new(&ui_dir)
                 .not_found_service(ServeFile::new(index)),
         )
-        .layer(axum::middleware::from_fn(ui_cache_headers))
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            response_headers,
+        ))
+        .layer(TraceLayer::new_for_http());
+    if let Some(cors) = cors_layer(&state.cfg) {
+        app = app.layer(cors);
+    }
+    app.with_state(state)
 }
 
-/// UI assets ship `no-cache` so browsers always revalidate: a stale
-/// cached app.js would keep serving pre-auth-change code and break
-/// the login wall for everyone behind it.
-async fn ui_cache_headers(req: Request, next: Next) -> Response {
+/// Build the CORS layer from `cors_origins`: empty = no CORS headers
+/// (same-origin only), "*" = permissive, otherwise an explicit
+/// origin allowlist with credentials enabled.
+fn cors_layer(cfg: &Config) -> Option<CorsLayer> {
+    use axum::http::{header, HeaderValue, Method};
+    if cfg.cors_origins.iter().any(|o| o.trim() == "*") {
+        return Some(CorsLayer::permissive());
+    }
+    let origins: Vec<HeaderValue> = cfg
+        .cors_origins
+        .iter()
+        .filter_map(|o| o.trim().parse().ok())
+        .collect();
+    if origins.is_empty() {
+        return None;
+    }
+    Some(
+        CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+            .allow_credentials(true),
+    )
+}
+
+/// Baseline security headers emitted when `security_headers` is on.
+/// `custom_headers` are applied afterwards and may override these.
+const SECURITY_HEADERS: &[(&str, &str)] = &[
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "SAMEORIGIN"),
+    ("referrer-policy", "no-referrer"),
+    ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
+    (
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; \
+         frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'",
+    ),
+];
+
+/// Response headers: UI assets get `no-cache` (a stale cached app.js
+/// would keep serving pre-auth-change code), plus the configured
+/// security/custom header sets on every response.
+async fn response_headers(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
     let is_ui = !req.uri().path().starts_with("/api");
     let mut res = next.run(req).await;
-    if is_ui && res.status().is_success() {
-        res.headers_mut().insert(
+    let cache_ui = is_ui && res.status().is_success();
+    let headers = res.headers_mut();
+    if cache_ui {
+        headers.insert(
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("no-cache"),
         );
+    }
+    if state.cfg.security_headers {
+        for (name, value) in SECURITY_HEADERS {
+            if let (Ok(n), Ok(v)) = (
+                axum::http::HeaderName::from_bytes(name.as_bytes()),
+                axum::http::HeaderValue::from_str(value),
+            ) {
+                if !headers.contains_key(&n) {
+                    headers.insert(n, v);
+                }
+            }
+        }
+    }
+    for (name, value) in &state.cfg.custom_headers {
+        if let (Ok(n), Ok(v)) = (
+            axum::http::HeaderName::from_bytes(name.as_bytes()),
+            axum::http::HeaderValue::from_str(value),
+        ) {
+            headers.insert(n, v);
+        }
     }
     res
 }
@@ -164,9 +245,27 @@ pub async fn serve(state: AppState, addr: std::net::SocketAddr) -> anyhow::Resul
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("listening on http://{addr}");
-    axum::serve(listener, app)
+    // ConnectInfo lets handlers see the peer address (login rate
+    // limiting keys on it).
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut term = signal(SignalKind::terminate())
+                    .expect("failed to install SIGTERM handler");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
             tracing::info!("shutdown signal received");
         })
         .await?;

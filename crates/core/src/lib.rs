@@ -446,6 +446,43 @@ pub struct Config {
     pub roa_snapshot_secs: u64,
     /// Notification repeat interval for unresolved alerts (seconds).
     pub notify_interval_secs: i64,
+    /// Seconds a source may stay disconnected (or its connector task
+    /// dead) before its observed RIB state is expired. Event-driven
+    /// feeds only emit on change, so staleness is a property of the
+    /// observing source, not individual paths. 0 disables.
+    pub source_stale_secs: u64,
+    /// Seconds between auto-respawn attempts for connector tasks that
+    /// exited or failed to build. Covers crashes the operator didn't
+    /// configure for (network blips, upstream restarts). 0 disables.
+    pub source_respawn_secs: u64,
+    /// CORS allowed origins for browser API access. Empty = no CORS
+    /// headers (same-origin only, the secure default). A single "*"
+    /// restores the old permissive behavior; otherwise list exact
+    /// origins like "https://dash.example.com" (credentials allowed).
+    pub cors_origins: Vec<String>,
+    /// Require a session/API key on the /api/irrd/* proxy endpoints
+    /// even when require_auth=false. They forward to an upstream HTTP
+    /// service, so anonymous callers could amplify requests to it and
+    /// pollute the client cache.
+    pub irrd_proxy_require_auth: bool,
+    /// Failed-login throttle: after this many failures for one
+    /// (IP, username) pair inside login_window_secs, further attempts
+    /// are refused for login_lockout_secs. 0 disables.
+    pub login_max_attempts: u32,
+    /// Sliding window for login_max_attempts (seconds).
+    pub login_window_secs: u64,
+    /// Lockout duration once login_max_attempts is exceeded (seconds).
+    pub login_lockout_secs: u64,
+    /// Emit baseline security headers (CSP, X-Frame-Options,
+    /// nosniff, Referrer-Policy) on every response.
+    pub security_headers: bool,
+    /// Extra response headers "Name" -> "value" applied to every
+    /// response after the baseline set, so they can also override it.
+    pub custom_headers: BTreeMap<String, String>,
+    /// Max prefixes post_snapshot_sweep re-evaluates per snapshot
+    /// end; the sweep rotates through the tracked set so large RIBs
+    /// are still fully covered over successive snapshots.
+    pub post_snapshot_sweep_max: usize,
     /// Fade-off: minimum seconds between repeats of the same dedup key.
     pub fadeoff_secs: i64,
     /// Delete resolved alerts older than this many days (0 keeps all).
@@ -476,6 +513,16 @@ impl Default for Config {
             irr_poll_secs: 60,
             roa_snapshot_secs: 600,
             notify_interval_secs: 86400,
+            source_stale_secs: 900,
+            source_respawn_secs: 60,
+            cors_origins: Vec::new(),
+            irrd_proxy_require_auth: true,
+            login_max_attempts: 10,
+            login_window_secs: 300,
+            login_lockout_secs: 900,
+            security_headers: true,
+            custom_headers: BTreeMap::new(),
+            post_snapshot_sweep_max: 100_000,
             fadeoff_secs: 360,
             alert_retention_days: 30,
             sources: vec![SourceConfig {
@@ -497,10 +544,22 @@ impl Default for Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceConfig {
     pub name: String,
-    /// "ris_live" | "mrt_dump" | "irrd3_feed"
+    /// "ris_live" | "mrt_dump" | "irrd3_feed" | "bgproutes_live" |
+    /// "mrt_updates"
     pub kind: String,
     pub enabled: bool,
     pub params: serde_json::Value,
+}
+
+/// Source names end up as Prometheus label values and map keys;
+/// restrict them to a safe charset. TOML `sources[]` bypasses the
+/// API-side check, so the engine filters on this too.
+pub fn valid_source_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// A live event pushed to API/WS subscribers.

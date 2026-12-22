@@ -293,11 +293,27 @@ impl RtrClient {
         }
         let mut set = self.roas.write().await;
         for (ptype, pdu) in pending.drain(..) {
-            Self::apply_pdu_to(&mut set, ptype, &pdu);
+            // A malformed PDU must never kill the session task:
+            // contain any panic to this single PDU.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Self::apply_pdu_to(&mut set, ptype, &pdu);
+            }));
         }
     }
 
     fn apply_pdu_to(set: &mut RoaSet, ptype: u8, pdu: &[u8]) {
+        // Minimum body length per PDU type, checked before ANY
+        // indexing: read_pdu only guarantees the 8-byte header, so a
+        // truncated PDU must never reach the pdu[8..] reads below.
+        let min_len = match ptype {
+            T_IPV4_PREFIX => 20, // hdr + flags/plen/mlen/reserved + addr4 + asn4
+            T_IPV6_PREFIX => 32, // hdr + flags/plen/mlen/reserved + addr16 + asn4
+            T_ASPA => 12,         // hdr + customer-asn (+ providers)
+            _ => return,
+        };
+        if pdu.len() < min_len {
+            return;
+        }
         let flags = pdu[8];
         let announce = (flags & 1) != 0;
         match ptype {
@@ -309,9 +325,6 @@ impl RtrClient {
                 // layout: hdr8 + flags,plen,mlen,zero(4) + addr + asn(4)
                 let addr_off = 12;
                 let asn_off = addr_off + addr_len;
-                if pdu.len() < asn_off + 4 {
-                    return;
-                }
                 let mut start = [0u8; 16];
                 if is_v4 {
                     start[12..].copy_from_slice(&pdu[addr_off..addr_off + 4]);
@@ -326,6 +339,12 @@ impl RtrClient {
                 ]);
                 let afi = if is_v4 { 4 } else { 6 };
                 let bits = if is_v4 { 32 } else { 128 };
+                // plen/mlen beyond the address space are malformed;
+                // pfx::mask would no-op and the ROA trie would index
+                // out of bounds.
+                if plen > bits || mlen > bits {
+                    return;
+                }
                 let masked = pfx::mask(&start, plen, bits);
                 let prefix = Prefix { afi, len: plen, start: masked };
                 if announce {
@@ -350,9 +369,6 @@ impl RtrClient {
                 // len = 8 + body(4 + 4n). customer at offset 12? Their
                 // pack: ver,type,flag,0 + len + customer + providers.
                 // bytes: [0]ver [1]type [2]flag [3]0 [4..8]len [8..12]customer [12..]providers
-                if pdu.len() < 12 {
-                    return;
-                }
                 let customer = u32::from_be_bytes([pdu[8], pdu[9], pdu[10], pdu[11]]);
                 let mut providers = Vec::new();
                 let mut o = 12;

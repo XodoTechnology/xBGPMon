@@ -53,6 +53,11 @@ pub struct MrtRow {
     pub ts: u32,
 }
 
+/// Sanity cap on a single MRT record's claimed payload length.
+/// Real TABLE_DUMP_V2/BGP4MP records are far smaller; a corrupt
+/// length field must not be able to force a multi-GB buffer.
+pub(crate) const MAX_MRT_RECORD: usize = 256 << 20;
+
 pub(crate) struct MrtReader<R: Read> {
     fh: R,
     buf: Vec<u8>,
@@ -98,10 +103,31 @@ impl<R: Read> MrtReader<R> {
         self.pos = start + take;
         s
     }
-    pub(crate) fn skip(&mut self, n: usize) {
-        self.need(n);
-        let start = self.pos.min(self.buf.len());
-        self.pos = (start + n).min(self.buf.len());
+    /// Advance `n` bytes without retaining them: consume buffered
+    /// bytes first, then read-and-discard the rest. Unlike need(), a
+    /// bogus huge length can't force a proportional allocation.
+    pub(crate) fn skip(&mut self, mut n: usize) {
+        let avail = self.buf.len().saturating_sub(self.pos);
+        if avail >= n {
+            self.pos += n;
+            if self.pos > (1 << 22) {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+            return;
+        }
+        n -= avail;
+        // Nothing buffered is needed past this point.
+        self.buf.clear();
+        self.pos = 0;
+        let mut chunk = vec![0u8; 1 << 22];
+        while n > 0 && !self.eof {
+            let want = n.min(chunk.len());
+            match self.fh.read(&mut chunk[..want]) {
+                Ok(0) | Err(_) => self.eof = true,
+                Ok(m) => n -= m,
+            }
+        }
     }
 }
 
@@ -277,6 +303,10 @@ pub fn routes(path: &str, cb: &mut dyn FnMut(MrtRow)) -> MrtStats {
         let mtype = be16(&hdr, 4);
         let subtype = be16(&hdr, 6);
         let length = be32(&hdr, 8) as usize;
+        if length > MAX_MRT_RECORD {
+            warn!("mrt dump: implausible record length {}, stopping", length);
+            break;
+        }
         if mtype != 13 {
             reader.skip(length);
             continue;
@@ -445,7 +475,12 @@ impl MrtDump {
         // Download BEFORE Snapshot Begin: a failed fetch must not
         // wipe this source's existing RIB state (Begin clears the
         // source's slots engine-side).
-        let dest = download(url, self.download_timeout_secs()).await?;
+        let dest = download(
+            url,
+            self.download_timeout_secs(),
+            self.max_download_bytes(),
+        )
+        .await?;
         let path = dest.to_string_lossy().to_string();
 
         let _ = tx
@@ -476,6 +511,16 @@ impl MrtDump {
             .get("download_timeout_secs")
             .and_then(|v| v.as_u64())
             .unwrap_or(900)
+    }
+
+    /// Cap on bytes fetched per dump (0 = unlimited). Defaults to 8
+    /// GiB -- generous for the largest public RIB dumps while still
+    /// bounding disk usage on a bad URL.
+    fn max_download_bytes(&self) -> u64 {
+        self.params
+            .get("max_download_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(8 * 1024 * 1024 * 1024)
     }
 
     async fn parse_and_emit(
@@ -554,7 +599,13 @@ impl MrtDump {
 
 /// Download `url` to a temp file (supports http(s) and local paths).
 /// `timeout_secs` bounds the whole transfer; local copies ignore it.
-pub(crate) async fn download(url: &str, timeout_secs: u64) -> anyhow::Result<PathBuf> {
+/// `max_bytes` caps the fetched size (0 = unlimited) so a bad URL
+/// can't fill the disk; the partial file is removed on overflow.
+pub(crate) async fn download(
+    url: &str,
+    timeout_secs: u64,
+    max_bytes: u64,
+) -> anyhow::Result<PathBuf> {
     let is_remote = url.starts_with("http://") || url.starts_with("https://");
     let dest = std::env::temp_dir().join(format!(
         "xbgpmon-mrt-{}-{}.bin",
@@ -569,12 +620,28 @@ pub(crate) async fn download(url: &str, timeout_secs: u64) -> anyhow::Result<Pat
             .build()?;
         let mut resp = client.get(url).send().await?.error_for_status()?;
         let mut f = tokio::fs::File::create(&dest).await?;
+        let mut written: u64 = 0;
         while let Some(chunk) = resp.chunk().await? {
+            if max_bytes > 0 && written + chunk.len() as u64 > max_bytes {
+                let _ = tokio::fs::remove_file(&dest).await;
+                anyhow::bail!(
+                    "download of {url} exceeds max_download_bytes ({max_bytes} bytes)"
+                );
+            }
+            written += chunk.len() as u64;
             f.write_all(&chunk).await?;
         }
         f.flush().await?;
     } else {
         let src = url.trim_start_matches("file://");
+        if max_bytes > 0 {
+            let len = tokio::fs::metadata(src).await?.len();
+            if len > max_bytes {
+                anyhow::bail!(
+                    "local file {src} is {len} bytes, exceeds max_download_bytes ({max_bytes})"
+                );
+            }
+        }
         tokio::fs::copy(src, &dest).await?;
     }
     Ok(dest)

@@ -229,6 +229,29 @@ impl Rib {
         m
     }
 
+    /// Drop every slot for `source` (all collectors/prefixes) and
+    /// fix the indexes. Used on snapshot Begin, source removal, and
+    /// stale-source expiry.
+    pub fn clear_source(&self, source: &str) {
+        let doomed: Vec<SlotKey> = self
+            .slots
+            .iter()
+            .filter(|e| &*e.key().0 == source)
+            .map(|e| e.key().clone())
+            .collect();
+        for k in doomed {
+            self.slots.remove(&k);
+            if let Some(mut set) = self.by_prefix.get_mut(&k.2) {
+                set.remove(&(k.0.clone(), k.1.clone()));
+                if set.is_empty() {
+                    drop(set);
+                    self.by_prefix.remove(&k.2);
+                    self.tracked_set.remove(&k.2);
+                }
+            }
+        }
+    }
+
     /// Mark a source as snapshot-syncing (Begin) or done (End).
     pub fn snapshot(&self, source: &str, _collector: &str, phase: SnapshotPhase) {
         match phase {
@@ -236,23 +259,7 @@ impl Rib {
                 self.syncing.insert(self.intern(source), true);
                 // wipe this source's slots: they will be repopulated
                 // by the incoming snapshot rows
-                let doomed: Vec<SlotKey> = self
-                    .slots
-                    .iter()
-                    .filter(|e| &*e.key().0 == source)
-                    .map(|e| e.key().clone())
-                    .collect();
-                for k in doomed {
-                    self.slots.remove(&k);
-                    if let Some(mut set) = self.by_prefix.get_mut(&k.2) {
-                        set.remove(&(k.0.clone(), k.1.clone()));
-                        if set.is_empty() {
-                            drop(set);
-                            self.by_prefix.remove(&k.2);
-                            self.tracked_set.remove(&k.2);
-                        }
-                    }
-                }
+                self.clear_source(source);
             }
             SnapshotPhase::End => {
                 self.syncing.remove(source);

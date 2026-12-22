@@ -42,7 +42,12 @@ impl IrrdFeed {
             .to_string()
     }
     fn interval(&self) -> u64 {
-        self.params.get("interval_secs").and_then(|v| v.as_u64()).unwrap_or(300)
+        // floor: interval_secs=0 would poll back-to-back forever
+        self.params
+            .get("interval_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(300)
+            .max(30)
     }
     fn max_prefixes(&self) -> usize {
         self.params

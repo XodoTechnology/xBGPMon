@@ -91,6 +91,9 @@ impl RoaTrie {
     }
 
     fn insert(&mut self, afi: u8, start: &[u8; 16], len: u8, idx: u32) {
+        // Clamp to the address space: callers are expected to
+        // validate, but a len > bits would index out of bounds.
+        let len = len.min(if afi == 4 { 32 } else { 128 });
         let mut node = 0u32;
         for i in 0..len {
             let b = Self::bit(start, afi, i) as usize;
@@ -107,6 +110,7 @@ impl RoaTrie {
     /// Visit every ROA index stored at depths <= `len` along `start`'s
     /// bit path -- i.e. every ROA prefix that covers (start,len).
     fn for_each_covering<F: FnMut(u32)>(&self, afi: u8, start: &[u8; 16], len: u8, mut f: F) {
+        let len = len.min(if afi == 4 { 32 } else { 128 });
         let mut node = 0u32;
         // depth-0 ROAs (/0) cover everything
         for &idx in &self.nodes[0].roas {
@@ -203,6 +207,12 @@ impl RoaSet {
     /// Insert/replace a ROA (announce).
     pub fn add_roa(&mut self, mut roa: Roa) {
         let Some(p) = roa.pfx else { return };
+        // Reject lengths outside the address space: pfx::mask no-ops
+        // on len > bits and the trie would index out of bounds.
+        let bits = if p.afi == 4 { 32 } else { 128 };
+        if p.len > bits || roa.max_len > bits {
+            return;
+        }
         roa.dead = false;
         let k = (roa.afi, p.start, p.len, roa.asn);
         if let Some(&old) = self.index.get(&k) {

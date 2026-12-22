@@ -52,8 +52,18 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
 - `crates/engine` -- watch trie, RIB (per source/collector/prefix peer
   paths, interned Arc<str> slot keys), monitors, alert pipeline
   (dedup/fadeoff/confirm/resolve), 1s ticker driving sweeps
-  (visibility, resolve 120s, roa-diff 900s, notify 300s, irr 60s
-  gate, webhook drain 30s, hourly purges incl. monitor-state prune).
+  (visibility, resolve 120s, roa-diff 900s, notify 300s, stale-source
+  60s, hourly purges incl. monitor-state prune). Network-bound sweeps
+  run on dedicated tasks, NOT the ticker: irr_sweep (60s), setmem_sweep
+  (monitor interval), webhook drain (30s) -- a hanging irrd3/webhook
+  endpoint must never stall stats or the other sweeps.
+  `stale_source_sweep` expires a source's RIB slots after
+  `source_stale_secs` (default 900, 0=off) of disconnect/dead task;
+  per-path TTL would be wrong since event feeds only emit on change.
+  The same 60s sweep auto-respawns dead connector tasks and retries
+  build failures, gated by `source_respawn_secs` (default 60, 0=off;
+  effective granularity is the sweep interval) via `respawn_at`
+  cooldowns -- only sources still wanted+enabled are respawned.
 - `crates/api` -- axum REST + `/api/ws/events` + auth middleware +
   ServeDir UI. NOTE: axum `nest("/api")` strips prefix before
   middleware -- public paths are "/auth/login" etc. Useful debug
@@ -77,6 +87,8 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   announces, collectors absent from a poll get withdrawals, and
   unpolled prefixes are retained out. Steady-state routes are
   re-evaluated by the engine's periodic sweeps instead.
+  `interval_secs` is floored at 30s (0 would poll back-to-back
+  forever).
 - **RTR serial + ROA persistence**: ROA set snapshots to
   `{database}.roas` every `roa_snapshot_secs` (default 600, 0=off;
   skipped for `:memory:`) via `RoaSet::export_snapshot`/`import_snapshot`
@@ -99,7 +111,20 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   every /api route incl. GETs + /ws/events needs a credential;
   only /auth/*, /health, /metrics stay public (paths arrive
   WITHOUT the /api prefix in middleware -- is_public matches both
-  forms anyway). API keys are stored as `sha256:<hex>`
+  forms anyway). `/api/irrd/*` is the exception to open GETs:
+  `irrd_proxy_require_auth` (default true) keeps the upstream proxy
+  authenticated even when require_auth=false, since anonymous
+  callers could amplify requests to irrd3 and pollute its cache.
+  Login is throttled per (client IP, username) by `login_max_attempts`
+  (default 10, 0=off) inside `login_window_secs` (300) -> locked out
+  for `login_lockout_secs` (900); in-memory `LoginGuard`, resets on
+  restart. Password changes (`POST /auth/password` self-service and
+  admin `PUT /users/{id}`) delete the user's OTHER sessions via
+  `Store::delete_user_sessions` -- the caller's own session is kept
+  on self-service; API keys are unaffected (not sessions).
+  `serve()` uses `into_make_service_with_connect_info` so handlers
+  see the peer address (login throttle key). API keys are stored
+  as `sha256:<hex>`
   + last-4 hint (plaintext shown once at creation); `migrate_api_keys`
   rewrites legacy plaintext rows on open. `/api/auth/bootstrap` only
   while users table empty; `bootstrap_admin_token` config optionally
@@ -123,20 +148,39 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   telegram|text; `config` JSON column carries format extras
   (telegram: {"chat_id": "..."}, url = https://api.telegram.org/bot
   <TOKEN>, posts to <url>/sendMessage; chat_id string or number).
+  `secret` and credential-bearing urls (slack/discord/telegram) are
+  masked as `********` in GET/POST/PUT responses (url_is_secret);
+  sending MASK back on PUT restores the stored value
+  (unmask_notifier_body runs before notifier_from_body validation).
   HMAC `X-Xbgpmon-Signature: sha256=<hmac("<ts>.<body>")>` when
   secret set (hyper lowercases header names on the wire). List reloads
   at boot, on CRUD via `engine.reload_notifiers()`, and every 60s.
   Manual API resolves dispatch via `engine.notify_alert`.
   `groups[]` routes by alert.group (empty = all). Failed POSTs enqueue
   into `webhook_queue` (body+ctype snapshot, attempts/next_attempt/
-  dead); `NotifierHub::drain_queue` runs on the 30s ticker tick,
+  dead); `NotifierHub::drain_queue` runs on a dedicated 30s task
+  (moved off the 1s ticker -- HTTP must never stall sweeps),
   re-reads the notifier (url/secret may have changed), retries with
   RETRY_BACKOFF [30,120,600,1800,7200,21600,86400]s, dead-letters after
   8. Queue depth -> `xbgpmon_webhook_queue_{pending,dead}` metrics.
-- **`/api/metrics`**: Prometheus text (public GET). `/api/rib/prefixes`
-  lists tracked RIB prefixes. `/api/version` reports running version +
-  latest GitHub release for `update_repo` (1h cache, failures degrade
-  to version-only); `/health` also carries `version`.
+- **`/api/metrics`**: Prometheus text (public GET); label values are
+  escaped (`\`, `"`, newline) and source names/kinds are filtered by
+  `xbgpmon_core::valid_source_name` in `Engine::effective_sources`
+  (TOML `sources[]` bypasses the API check, so the engine enforces
+  it too). `/api/rib/prefixes` lists tracked RIB prefixes.
+  `/api/version` reports running version + latest GitHub release for
+  `update_repo` (strict owner/repo charset, 1h cache, failures
+  degrade to version-only); `/health` also carries `version`.
+- **HTTP hardening**: `cors_origins` config drives CORS -- empty =
+  no CORS headers (same-origin only, secure default), "*" =
+  permissive, otherwise an explicit allowlist with credentials.
+  `security_headers` (default true) emits CSP (script-src 'self',
+  style-src 'unsafe-inline' -- the SPA uses inline style attrs),
+  X-Frame-Options SAMEORIGIN, nosniff, Referrer-Policy no-referrer,
+  Permissions-Policy; `custom_headers` (TOML table) adds/overrides
+  arbitrary response headers. Telegram notifier URLs must parse as
+  https://api.telegram.org/bot<TOKEN> exactly (host checked, not
+  substring).
 - **Peer-count semantics**: RIB peers are (source,collector,peer)
   identities; irrd3_feed contributes one pseudo-peer per RIS collector
   (~3-20), RIS Live hundreds of real peers. Set
@@ -151,6 +195,10 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   (prefix, origin) via `Rib::origin_paths` and re-runs `on_event` with
   full state. Event-driven checks (rpki/path_match/newprefix) already
   ran per-event; dedup keys + fired_once keep re-runs idempotent.
+  Each pass is bounded by `post_snapshot_sweep_max` (default 100k,
+  0 treated as 1) and rotates through the tracked set via
+  `post_snap_cursor`, so huge watches can't make one sweep run
+  unboundedly.
 - **MOAS monitor**: `moas` watch flag; alerts when >=2 origins each
   have >= `moas_min_peers` peers (default 2, `moas` monitor instance
   `threshold_min_peers`). Dedup `moas:{wid}:{prefix}`, resolves when
@@ -176,7 +224,8 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   configured RTR publishing them (snapshot codec already round-trips
   them).
 - **setmem monitor** (IRR set membership): monitor kind `setmem`,
-  params `targets[]` (ASNs like "13335"/"AS13335" -> reverse lookup
+  params `targets[]` (ASNs parsed via `pfx::asn` -- "13335"/"AS13335"/
+  "as13335"/asdot "1.10" -> reverse lookup
   via `/api/member-of?target=`; anything else -> `/api/set-expansion?name=`)
   + `interval_seconds` (clamped 300..86400, default 900). Periodic
   `setmem_sweep` diffs canonical membership signatures
@@ -190,7 +239,11 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   after restart (by design for v1). All per-condition maps
   (fired_once, last_fired, irr_checked, path_baseline, renotify_at)
   are pruned hourly at 30d via `monitors::prune_state`; worst case is
-  a silent re-warm or dedup-bumped re-fire.
+  a silent re-warm or dedup-bumped re-fire. newprefix's fired_once
+  marker is committed inside `Engine::raise()` only AFTER the alert
+  row persists (dedup_key `newprefix:` prefix is stripped to recover
+  the `np:` seen_key) -- a store error retries on the next announce
+  instead of losing the alert permanently.
 - RIS Live practical sub cap ~10k prefixes (engine truncates feed).
 - **bgproutes_live**: WS `wss://websocket.bgproutes.io/?api_key=K`;
   prefix association via GET `{live_manager}/update_live_prefixes?
@@ -199,9 +252,11 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   every 3h (server lapses associations after ~4h idle). `subscription_
   mode`="prefixes" (default, pushes feed) | "key" (passive, uses
   dashboard-bound prefixes). Wire: announce iff `prefixes` key present
-  (comma-sep); withdraw prefix key unverified -- parser tries
-  "withdraws" then withdrawn_prefixes/withdrawn/prefix fallbacks, fix
-  once real traffic is seen. `vp`="asn_ip" is the peer for `update`,
+  (comma-sep); withdraw prefix key still unverified -- parser tries
+  "withdraws" then withdrawn_prefixes/withdrawn fallbacks only.
+  "prefix" (singular) was REMOVED from the fallback list: if bgproutes
+  ever announces under that key it would invert into a withdraw;
+  unknown shapes are skipped instead. `vp`="asn_ip" is the peer for `update`,
   parent exporter for `bmp_update` (then `bmp_peer`="asn_ip" is the
   real peer -> peer/peer_asn, vp stays collector). peer_asn comes from
   those fields (NOT as-path) so announce/withdraw peer_keys match.
@@ -211,7 +266,13 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   `[A-Za-z0-9_-]+\.\d{8}\.\d{4}\.bz2`), sorted by embedded
   YYYYMMDD.HHMM stamp; `start_mode`="latest" seeds last_key at newest
   (in-memory only, no backlog on restart), "all" drains up to
-  `max_files`/poll oldest-first. Records are MRT type 16/17
+  `max_files`/poll oldest-first. Each poll fetches BOTH the current
+  and previous month listings (files stamped late on a month's last
+  day can upload after midnight); a failed month listing doesn't sink
+  the poll, but if EVERY listing fails the source reports
+  disconnected. `collector` defaults to the listing URL's first path
+  segment (authority stripped first -- archive.routeviews.org/
+  route-views2/... -> "route-views2"). Records are MRT type 16/17
   (BGP4MP/BGP4MP_ET): ET carries a 4B microsecond ts INSIDE Length;
   subtypes 1/6 = MESSAGE(_LOCAL) 2-byte AS fields, 4/7 =
   MESSAGE(_AS4)(_LOCAL) 4-byte; peer hdr = peer_as local_as ifindex(2)
@@ -221,10 +282,40 @@ Env overrides: `XBGPMON_BIND`, `XBGPMON_DATABASE`, `XBGPMON_IRRD3_URL`,
   prefers AS4_PATH attr(17). MP_REACH(14)/MP_UNREACH(15) handled for
   afi 1/2 safi 1 (v6 updates ONLY come via MP attrs). Verified vs real
   route-views2 file: ~109k records -> ~300k prefix events/file.
+- **MRT record length cap**: `MAX_MRT_RECORD` (256MiB) in mrt.rs
+  rejects implausible record lengths in both parsers (mrt_dump
+  `routes()` and mrt_updates `updates()`). `MrtReader::skip()`
+  streams-discards instead of buffering, so a corrupt length can't
+  force a multi-GB allocation; `need()`/`bytes()` still cap implicit
+  buffering at the record cap.
+- **RTR panic containment**: `RtrClient` validates per-PDU-type
+  minimum lengths and `plen`/`mlen <= address bits` before indexing
+  (plen>bits made pfx::mask a no-op -> ROA trie OOB panic), and each
+  PDU is applied under `catch_unwind` so one malformed PDU can't kill
+  the sync task. `RoaSet::add_roa`/`RoaTrie::{insert,
+  for_each_covering}` also clamp/reject out-of-range lengths.
+- **resolve_sweep parses the alert's `prefix` column**, not the dedup
+  key: dedup keys embed the prefix verbatim and IPv6 prefixes contain
+  ':', so split(':') parsing could never resolve v6 alerts. Fields
+  after the prefix (asn/origin/penult) never contain ':' and are read
+  relative to the key's END (tail1/tail2).
+- **path_match regex cache invalidates on pattern change**:
+  `MonitorState.path_regex` stores `(pattern, Option<Regex>)` per
+  watch; `cached_path_regex` recompiles when the stored pattern
+  differs (plain or_insert kept the first-compiled regex forever).
+- **RIS Live beacon filter is announce-only**: beacon withdrawals are
+  never filtered -- dropping one would leave a phantom RIB entry for
+  any beacon announce that got through via possibleRIS; a withdraw
+  for an untracked prefix is a harmless no-op.
 - **Compression is detected by magic bytes** (BZh=bzip2, 1f8b=gzip),
   NOT filename: `download()` stages to `.bin` temp paths so
   `ends_with(".gz"/".bz2")` never matches. mrt_dump had this latent
   bug too (would parse gz dumps as raw) -- fixed same way.
+  `download(url, timeout, max_bytes)` caps fetched bytes per source
+  param `max_download_bytes` (default 8 GiB, 0=unlimited) so a bad
+  URL can't fill the disk; partial files are removed on overflow.
+- **Graceful shutdown** handles SIGINT AND SIGTERM (unix); the doc
+  previously claimed SIGTERM but only ctrl_c was wired.
 - **MRT AS_PATH wire format (verified vs real RIS bview 2026-12)**:
   TABLE_DUMP_V2 stores AS_SEQUENCE(2)/AS_SET(1) with 4-octet ASNs;
   types 3/4 are AS_CONFED_* (2-octet, stripped). AS4_PATH attr (17)

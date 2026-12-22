@@ -155,8 +155,9 @@ pub struct MonitorState {
     /// unix ts of last touch). The ts lets the periodic prune drop
     /// entries for prefixes that went quiet.
     pub path_baseline: DashMap<(i64, Prefix, u32), (HashSet<u32>, i64)>,
-    /// regexes compiled per watch for path_match
-    pub path_regex: DashMap<i64, Option<Regex>>,
+    /// regexes compiled per watch for path_match, keyed by the
+    /// pattern they were built from so edits recompile
+    pub path_regex: DashMap<i64, (String, Option<Regex>)>,
     /// (asn, prefix) pairs awaiting an IRR route-object check.
     /// Drained by the periodic sweep so IRR HTTP latency never sits
     /// on the BGP event path.
@@ -234,6 +235,24 @@ fn alert(
         acked_at: None,
         silenced_until: None,
     }
+}
+
+/// Cached path_match regex for watch `wid`. Recompiles when the
+/// watch's pattern changed -- a plain or_insert cache would keep
+/// the first-compiled pattern forever.
+fn cached_path_regex<'a>(
+    state: &'a MonitorState,
+    wid: i64,
+    pat: &str,
+) -> dashmap::mapref::one::RefMut<'a, i64, (String, Option<Regex>)> {
+    let mut e = state
+        .path_regex
+        .entry(wid)
+        .or_insert_with(|| (pat.to_string(), Regex::new(pat).ok()));
+    if e.0 != pat {
+        *e = (pat.to_string(), Regex::new(pat).ok());
+    }
+    e
 }
 
 /// Evaluate all per-watch monitors for one BGP event.
@@ -344,11 +363,11 @@ pub async fn on_event(ctx: &MonCtx<'_>, ev: &BgpEvent, matching: &[i64]) -> Vec<
                     // seen_announcements is global; scope per watch via
                     // the seen_key in fired_once style -- we use a
                     // dedicated set stored in state.fired_once with np:
+                    // NOTE: fired_once is committed by Engine::raise()
+                    // only after the alert row persists, so a store
+                    // failure retries on the next announce instead of
+                    // losing the alert.
                     if !ctx.state.fired_once.contains_key(&seen_key) {
-                        ctx.state.fired_once.insert(
-                            seen_key.clone(),
-                            chrono::Utc::now().timestamp(),
-                        );
                         out.push(alert(
                             "newprefix",
                             Severity::Low,
@@ -463,12 +482,8 @@ pub async fn on_event(ctx: &MonCtx<'_>, ev: &BgpEvent, matching: &[i64]) -> Vec<
         // ---------- path_match ----------
         if let Some(pat) = &w.monitors.path_match {
             if ev.kind == EventKind::Announce && !ev.path.is_empty() {
-                let re = ctx
-                    .state
-                    .path_regex
-                    .entry(w.id)
-                    .or_insert_with(|| Regex::new(pat).ok());
-                if let Some(re) = re.as_ref() {
+                let re = cached_path_regex(ctx.state, w.id, pat);
+                if let Some(re) = re.1.as_ref() {
                     let path_str = ev.path.to_space_string();
                     if re.is_match(&path_str) {
                         let dedup = format!(
@@ -683,19 +698,16 @@ pub async fn setmem_sweep(
             continue;
         }
 
-        // "AS13335"/"13335" -> member-of; anything else -> expansion
-        let digits = target.strip_prefix("AS").unwrap_or(target);
-        let is_asn = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
-        let fetched = if is_asn {
-            match digits.parse::<u32>() {
-                Ok(n) => irrd
-                    .member_of(&format!("AS{n}"))
-                    .await
-                    .map(|v| memberof_signature(&v)),
-                Err(_) => None,
-            }
-        } else {
-            irrd.set_expansion(target).await.map(|v| expansion_signature(&v))
+        // "AS13335"/"as13335"/"13335" -> member-of; anything else ->
+        // expansion. pfx::asn is case-insensitive and also accepts
+        // asdot notation.
+        let asn = pfx::asn(target);
+        let fetched = match asn {
+            Some(n) => irrd
+                .member_of(&format!("AS{n}"))
+                .await
+                .map(|v| memberof_signature(&v)),
+            None => irrd.set_expansion(target).await.map(|v| expansion_signature(&v)),
         };
         // upstream error: leave checked_at stale so the next sweep retries
         let Some(members) = fetched else { continue };
@@ -721,18 +733,18 @@ pub async fn setmem_sweep(
             continue;
         }
 
+        let is_asn = asn.is_some();
         let direction = if is_asn { "sets-containing" } else { "members" };
-        let subject = if is_asn {
-            format!("AS{digits}")
-        } else {
-            target.to_string()
+        let subject = match asn {
+            Some(n) => format!("AS{n}"),
+            None => target.to_string(),
         };
         out.push(alert(
             "setmem",
             if is_asn { Severity::Medium } else { Severity::Low },
             None,
             None,
-            digits.parse::<u32>().ok().filter(|_| is_asn),
+            asn,
             format!(
                 "{} IRR {} changed: +{} / -{}",
                 subject,
@@ -875,13 +887,24 @@ pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> 
     };
     let mut out = Vec::new();
     for (dedup, prefix_text) in open_keys {
-        // dedup formats: "hijack:{wid}:{prefix}:{asn}", "rpki:{prefix}:{asn}:invalid"
+        // dedup formats embed the prefix text verbatim, and IPv6
+        // prefixes contain ':' -- positional split(':') parsing loses
+        // the prefix entirely. The alert's stored prefix column is
+        // authoritative; fields after the prefix (asn, origin,
+        // penultimate) never contain colons, so they are read
+        // relative to the END of the key.
+        //   hijack:{wid}:{prefix}:{origin}   rpki:{prefix}:{origin}:{state}
+        //   moas:{wid}:{prefix}              asnmon:{asn}:{prefix}
+        //   pathnbr:{wid}:{prefix}:{origin}:{penult}
+        //   pathmatch:{wid}:{prefix}:{path}  aspa:{wid}:{prefix}:{asn}
+        //   visibility:{wid}                 setmem:{target}
+        let pfx = xbgpmon_core::Prefix::parse(prefix_text);
         let parts: Vec<&str> = dedup.split(':').collect();
+        let n = parts.len();
+        let tail1 = if n >= 1 { parts[n - 1] } else { "" };
+        let tail2 = if n >= 2 { parts[n - 2] } else { "" };
         if parts.first() == Some(&"hijack") && parts.len() >= 4 {
-            if let (Some(p), Some(o)) = (
-                xbgpmon_core::Prefix::parse(parts[2]),
-                parts[3].parse::<u32>().ok(),
-            ) {
+            if let (Some(p), Some(o)) = (pfx, tail1.parse::<u32>().ok()) {
                 // watch id is parts[1]; resolve when the watch is gone,
                 // disabled, now expects this origin, or the origin
                 // stopped being announced
@@ -899,10 +922,7 @@ pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> 
                 }
             }
         } else if parts.first() == Some(&"rpki") && parts.len() >= 3 {
-            if let (Some(p), Some(o)) = (
-                xbgpmon_core::Prefix::parse(parts[1]),
-                parts[2].parse::<u32>().ok(),
-            ) {
+            if let (Some(p), Some(o)) = (pfx, tail2.parse::<u32>().ok()) {
                 if ctx.roas.rov(&p, o) == Rov::Valid {
                     out.push(dedup.clone());
                 }
@@ -910,7 +930,7 @@ pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> 
         } else if parts.first() == Some(&"moas") && parts.len() >= 3 {
             // dedup "moas:{wid}:{prefix}" -- resolve when the watch is
             // gone/disabled/moas-off, or qualifying origins drop < 2
-            if let Some(p) = xbgpmon_core::Prefix::parse(parts[2]) {
+            if let Some(p) = pfx {
                 let wid: i64 = parts[1].parse().unwrap_or(0);
                 let watch_ok = ctx
                     .watches
@@ -954,10 +974,7 @@ pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> 
             // dedup "asnmon:{asn}:{prefix}" -- resolve when the origin
             // stopped announcing; the IRR sweep resolves the
             // "route object appeared" case itself
-            if let (Some(p), Some(o)) = (
-                xbgpmon_core::Prefix::parse(parts[2]),
-                parts[1].parse::<u32>().ok(),
-            ) {
+            if let (Some(p), Some(o)) = (pfx, parts[1].parse::<u32>().ok()) {
                 if ctx.rib.peer_count(p, Some(o), &syncing) == 0 {
                     out.push(dedup.clone());
                 }
@@ -968,9 +985,9 @@ pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> 
             // path still shows that neighbor for the origin
             if let (Ok(wid), Some(p), Ok(o), Ok(pen)) = (
                 parts[1].parse::<i64>(),
-                xbgpmon_core::Prefix::parse(parts[2]),
-                parts[3].parse::<u32>(),
-                parts[4].parse::<u32>(),
+                pfx,
+                tail2.parse::<u32>(),
+                tail1.parse::<u32>(),
             ) {
                 let watch_ok = ctx
                     .watches
@@ -1006,14 +1023,10 @@ pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> 
                             None
                         }
                     });
-                let still_matching = match (pat, xbgpmon_core::Prefix::parse(parts[2])) {
+                let still_matching = match (pat, pfx) {
                     (Some(pat), Some(p)) => {
-                        let re = ctx
-                            .state
-                            .path_regex
-                            .entry(wid)
-                            .or_insert_with(|| Regex::new(&pat).ok());
-                        re.as_ref().is_some_and(|re| {
+                        let re = cached_path_regex(ctx.state, wid, &pat);
+                        re.1.as_ref().is_some_and(|re| {
                             ctx.rib.paths_for(p, 50).iter().any(|pp| {
                                 re.is_match(&pp.path.to_space_string())
                             })
@@ -1031,8 +1044,8 @@ pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> 
             // current path still violates it
             if let (Ok(wid), Some(p), Ok(asn)) = (
                 parts[1].parse::<i64>(),
-                xbgpmon_core::Prefix::parse(parts[2]),
-                parts[3].parse::<u32>(),
+                pfx,
+                tail1.parse::<u32>(),
             ) {
                 let watch_ok = ctx
                     .watches
@@ -1071,7 +1084,6 @@ pub async fn resolve_sweep(ctx: &MonCtx<'_>, open_keys: &[(String, String)]) -> 
                 out.push(dedup.clone());
             }
         }
-        let _ = prefix_text;
     }
     out
 }

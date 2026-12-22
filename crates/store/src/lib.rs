@@ -1001,6 +1001,22 @@ impl Store {
         Ok(())
     }
 
+    /// Delete a user's sessions, optionally keeping one token (the
+    /// caller's current session). Used on password changes so stolen
+    /// sessions don't survive a credential rotation. Returns the
+    /// number of sessions removed.
+    pub fn delete_user_sessions(&self, user_id: i64, keep_token: Option<&str>) -> Result<usize> {
+        let c = self.lock();
+        let n = match keep_token {
+            Some(t) => c.execute(
+                "DELETE FROM sessions WHERE user_id=?1 AND token != ?2",
+                params![user_id, t],
+            )?,
+            None => c.execute("DELETE FROM sessions WHERE user_id=?1", params![user_id])?,
+        };
+        Ok(n)
+    }
+
     /// Store an API key. Only the SHA-256 hash is persisted; the
     /// plaintext is shown to the caller exactly once at creation.
     /// `hint` keeps the last 4 chars of the plaintext so the UI can

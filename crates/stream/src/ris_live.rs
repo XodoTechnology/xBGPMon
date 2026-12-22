@@ -451,7 +451,11 @@ fn parse_ris_message(data: &Value, source: &str, beacons: &[Prefix]) -> Vec<BgpE
                     next_hop: Option<std::net::IpAddr>| {
         let Some(pr) = pfx::range(prefix_str) else { return };
         let prefix = Prefix::new(pr.afi, pr.len, pr.start);
-        if !possible_ris && is_beacon(&prefix, beacons) {
+        // Beacon prefixes are filtered on ANNOUNCE only. Dropping the
+        // matching withdraw would leave a phantom RIB entry for any
+        // beacon route that did get through (possibleRIS path); a
+        // withdraw for an untracked prefix is a harmless no-op.
+        if kind == EventKind::Announce && !possible_ris && is_beacon(&prefix, beacons) {
             return;
         }
         out.push(BgpEvent {

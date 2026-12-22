@@ -1,6 +1,6 @@
 //! REST handlers.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -56,7 +56,23 @@ pub async fn version_info(State(s): State<AppState>) -> Response {
         "git_sha": env!("XBM_GIT_SHA"),
         "repo": s.cfg.update_repo,
     });
-    if let Some(repo) = s.cfg.update_repo.as_deref().filter(|r| !r.is_empty()) {
+    // update_repo is interpolated into the GitHub API path; only
+    // accept a strict owner/repo shape so config typos (or worse)
+    // can't reshape the request.
+    let repo_ok = |r: &str| {
+        let mut parts = r.split('/');
+        matches!((parts.next(), parts.next(), parts.next()), (Some(a), Some(b), None)
+            if !a.is_empty() && !b.is_empty()
+                && a.chars().chain(b.chars()).all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+                }))
+    };
+    if let Some(repo) = s
+        .cfg
+        .update_repo
+        .as_deref()
+        .filter(|r| !r.is_empty() && repo_ok(r))
+    {
         if let Some(latest) = latest_release(repo).await {
             out["latest_version"] = json!(latest.tag);
             out["release_url"] = json!(latest.url);
@@ -144,6 +160,14 @@ pub async fn sources(State(s): State<AppState>) -> Json<Vec<SourceStatus>> {
     Json(s.engine.stats().await.sources)
 }
 
+/// Prometheus label escaping: backslash, quote and newline are the
+/// only bytes that can break out of a `label="value"` pair.
+fn metric_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
 /// GET /metrics -- Prometheus text exposition of engine stats.
 pub async fn metrics(State(s): State<AppState>) -> Response {
     let st = s.engine.stats().await;
@@ -175,10 +199,11 @@ pub async fn metrics(State(s): State<AppState>) -> Response {
     o.push_str("# HELP xbgpmon_source_updates_total Updates received per source\n");
     o.push_str("# TYPE xbgpmon_source_updates_total counter\n");
     for src in &st.sources {
-        let name = src.name.replace('"', "");
+        let name = metric_escape(&src.name);
+        let kind = metric_escape(&src.kind);
         o.push_str(&format!(
             "xbgpmon_source_connected{{name=\"{}\",kind=\"{}\"}} {}\n",
-            name, src.kind, src.connected as u8
+            name, kind, src.connected as u8
         ));
         o.push_str(&format!(
             "xbgpmon_source_updates_total{{name=\"{}\"}} {}\n",
@@ -502,7 +527,17 @@ fn notifier_from_body(id: i64, created_at: String, name: String, b: NotifierBody
         if !chat {
             return Err("telegram format requires config.chat_id".into());
         }
-        if !b.url.contains("api.telegram.org/bot") {
+        // The bot token lives in the URL path, so the host must be
+        // exactly api.telegram.org -- a substring check would accept
+        // lookalike hosts like evil.example/api.telegram.org/botX.
+        let telegram_ok = reqwest::Url::parse(&b.url)
+            .map(|u| {
+                u.scheme() == "https"
+                    && u.host_str() == Some("api.telegram.org")
+                    && u.path().starts_with("/bot")
+            })
+            .unwrap_or(false);
+        if !telegram_ok {
             return Err("telegram url must be https://api.telegram.org/bot<TOKEN>".into());
         }
     }
@@ -530,9 +565,42 @@ fn notifier_from_body(id: i64, created_at: String, name: String, b: NotifierBody
     })
 }
 
+/// Notifier formats whose URL embeds credentials (slack/discord
+/// webhook tokens, telegram bot token). Masked in API responses;
+/// json/text endpoints are returned verbatim.
+fn url_is_secret(format: &str) -> bool {
+    matches!(format, "slack" | "discord" | "telegram")
+}
+
+/// Clone of `n` safe to return from the API: `secret` and
+/// credential-bearing URLs are replaced by the MASK sentinel.
+/// Sending MASK back on PUT keeps the stored value.
+fn mask_notifier(n: &Notifier) -> Notifier {
+    let mut m = n.clone();
+    if m.secret.is_some() {
+        m.secret = Some(MASK.into());
+    }
+    if url_is_secret(&m.format) {
+        m.url = MASK.into();
+    }
+    m
+}
+
+/// Restore MASK sentinels in a PUT body from the stored notifier.
+/// Must run before notifier_from_body validation (masked URLs fail
+/// the http(s) and telegram checks).
+fn unmask_notifier_body(b: &mut NotifierBody, existing: &Notifier) {
+    if b.secret.as_deref() == Some(MASK) {
+        b.secret = existing.secret.clone();
+    }
+    if b.url == MASK {
+        b.url = existing.url.clone();
+    }
+}
+
 pub async fn list_notifiers(State(s): State<AppState>) -> Response {
     match s.store.list_notifiers() {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => Json(v.iter().map(mask_notifier).collect::<Vec<_>>()).into_response(),
         Err(e) => err(e),
     }
 }
@@ -550,7 +618,7 @@ pub async fn create_notifier(
         Ok(id) => {
             let _ = s.engine.reload_notifiers().await;
             n.id = id;
-            (StatusCode::CREATED, Json(n)).into_response()
+            (StatusCode::CREATED, Json(mask_notifier(&n))).into_response()
         }
         Err(e) => err(e),
     }
@@ -558,7 +626,7 @@ pub async fn create_notifier(
 
 pub async fn get_notifier(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
     match s.store.get_notifier(id) {
-        Ok(Some(n)) => Json(n).into_response(),
+        Ok(Some(n)) => Json(mask_notifier(&n)).into_response(),
         Ok(None) => not_found("notifier"),
         Err(e) => err(e),
     }
@@ -575,6 +643,8 @@ pub async fn update_notifier(
         Ok(None) => return not_found("notifier"),
         Err(e) => return err(e),
     };
+    let mut b = b;
+    unmask_notifier_body(&mut b, &existing);
     let n = match notifier_from_body(id, existing.created_at, existing.name, b) {
         Ok(n) => n,
         Err(m) => return bad_request(&m),
@@ -583,7 +653,7 @@ pub async fn update_notifier(
     match s.store.upsert_notifier(&mut n) {
         Ok(_) => {
             let _ = s.engine.reload_notifiers().await;
-            Json(n).into_response()
+            Json(mask_notifier(&n)).into_response()
         }
         Err(e) => err(e),
     }
@@ -683,13 +753,8 @@ pub struct SourceBody {
     pub params: Option<Value>,
 }
 
-fn valid_source_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
+// valid_source_name comes from xbgpmon_core (glob import above);
+// the engine applies the same rule to TOML sources[].
 
 pub async fn list_source_configs(State(s): State<AppState>) -> Response {
     let db_names: HashSet<String> = match s.store.list_sources() {
@@ -1064,16 +1129,45 @@ pub struct LoginBody {
 
 pub async fn login(
     State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Json(b): Json<LoginBody>,
 ) -> Response {
+    // Brute-force throttle: failures are counted per (IP, username)
+    // in a sliding window; tripping the threshold locks the pair out
+    // for login_lockout_secs. login_max_attempts=0 disables it.
+    let key = format!("{}|{}", peer.ip(), b.username.to_lowercase());
+    let now = chrono::Utc::now().timestamp();
+    if s.cfg.login_max_attempts > 0 {
+        if let Some(secs) = s.login_guard.locked_for(&key, now) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error": format!("too many failed attempts; retry in {secs}s")})),
+            )
+                .into_response();
+        }
+    }
+    let record_failure = |s: &AppState| {
+        s.login_guard.record_failure(
+            &key,
+            now,
+            s.cfg.login_max_attempts,
+            s.cfg.login_window_secs as i64,
+            s.cfg.login_lockout_secs as i64,
+        );
+    };
     let user = match s.store.get_user_by_name(&b.username) {
         Ok(Some(u)) => u,
-        _ => return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad credentials"}))).into_response(),
+        _ => {
+            record_failure(&s);
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad credentials"}))).into_response();
+        }
     };
     if !Store::verify_password(&user.pass_hash, &b.password) {
+        record_failure(&s);
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad credentials"}))).into_response();
     }
+    s.login_guard.clear(&key);
     let token = xbgpmon_store::random_token(32);
     if let Err(e) = s.store.create_session(&token, user.id, SESSION_TTL_SECS) {
         return err(e);
@@ -1192,7 +1286,15 @@ pub async fn change_password(
     }
     let hash = Store::hash_password(&b.new_password);
     match s.store.set_user_password(user.id, &hash) {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(()) => {
+            // Credential rotation: kill every other session so a
+            // stolen cookie can't outlive the password change. The
+            // caller's own token is kept; API keys aren't sessions
+            // and are unaffected.
+            let keep = auth::credential(&headers);
+            let _ = s.store.delete_user_sessions(user.id, keep.as_deref());
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => err(e),
     }
 }
@@ -1300,6 +1402,8 @@ pub async fn update_user(
         }
         let hash = Store::hash_password(pw);
         if let Err(e) = s.store.set_user_password(id, &hash) { return err(e); }
+        // Admin-forced reset: drop all of the target's sessions.
+        let _ = s.store.delete_user_sessions(id, None);
     }
     Json(json!({"ok": true})).into_response()
 }

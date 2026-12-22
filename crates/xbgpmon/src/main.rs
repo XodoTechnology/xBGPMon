@@ -106,6 +106,12 @@ async fn main() -> Result<()> {
     let engine = Engine::new(Arc::clone(&store), cfg.clone())?.start();
     let irrd = IrrdClient::new(&cfg.irrd3_url)?;
 
-    let state = AppState { engine, store, irrd, cfg: cfg.clone() };
+    let state = AppState {
+        engine,
+        store,
+        irrd,
+        cfg: cfg.clone(),
+        login_guard: Default::default(),
+    };
     xbgpmon_api::serve(state, cfg.bind.parse()?).await
 }

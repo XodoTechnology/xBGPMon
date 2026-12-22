@@ -24,6 +24,7 @@
 
 use anyhow::anyhow;
 use async_trait::async_trait;
+use chrono::Datelike;
 use regex::Regex;
 use serde_json::Value;
 use std::io::Read;
@@ -34,7 +35,7 @@ use tracing::{info, warn};
 use xbgpmon_core::{AsPath, BgpEvent, EventKind, Prefix, SourceStatus};
 use xbgpmon_pfx as pfx;
 
-use crate::mrt::{be16, be32, download, parse_as_path_value, MrtReader};
+use crate::mrt::{be16, be32, download, parse_as_path_value, MrtReader, MAX_MRT_RECORD};
 use crate::{Connector, PrefixFeed, SourceMsg};
 
 // ---------------- parser ----------------
@@ -75,6 +76,10 @@ pub fn updates<R: Read>(reader: R, cb: &mut dyn FnMut(UpdRow)) -> UpdStats {
         let mtype = be16(&hdr, 4);
         let subtype = be16(&hdr, 6);
         let length = be32(&hdr, 8) as usize;
+        if length > MAX_MRT_RECORD {
+            warn!("mrt updates: implausible record length {}, stopping", length);
+            break;
+        }
         // BGP4MP_ET (17) and the other _ET types carry a 4-byte
         // microsecond timestamp inside Length, before the message.
         let et = matches!(mtype, 17 | 33 | 49);
@@ -455,9 +460,11 @@ impl MrtUpdates {
         // archive.routeviews.org/route-views2/... -> "route-views2",
         // data.ris.ripe.net/rrc00/... -> "rrc00".
         let url = self.str_param("listing_url", "");
-        let path = url
-            .split("://")
-            .nth(1)
+        let after_scheme = url.split_once("://").map(|x| x.1).unwrap_or("");
+        // drop the authority (host[:port]) before taking path segments
+        let path = after_scheme
+            .split_once('/')
+            .map(|x| x.1)
             .unwrap_or("")
             .split('/')
             .find(|s| !s.is_empty());
@@ -524,90 +531,124 @@ impl Connector for MrtUpdates {
         let mut first = true;
 
         loop {
-            let month = chrono::Utc::now().format("%Y.%m").to_string();
-            let url = listing_tpl.replace("{month}", &month);
-            match self.poll_listing(&url, &file_re).await {
-                Ok(files) => {
-                    // files sorted ascending by (stamp, name)
-                    let mut pending: Vec<(String, String)> = files
-                        .into_iter()
-                        .map(|f| key_of(&f))
-                        .collect();
-                    pending.sort();
-                    if first {
-                        first = false;
-                        if !start_all {
-                            if let Some(latest) = pending.last().cloned() {
-                                info!(
-                                    "{}: starting at latest update file {} (set start_mode=\"all\" to drain backlog)",
-                                    self.name, latest.1
-                                );
-                                last_key = Some(latest);
-                            }
+            // Poll the current month AND the previous one: files
+            // stamped late on the last day of a month can be uploaded
+            // after midnight and would otherwise be missed forever.
+            let now = chrono::Utc::now();
+            let month = now.format("%Y.%m").to_string();
+            let prev_month = (now
+                .date_naive()
+                .with_day(1)
+                .unwrap_or_else(|| now.date_naive())
+                - chrono::Duration::days(1))
+            .format("%Y.%m")
+            .to_string();
+            let mut month_urls = vec![listing_tpl.replace("{month}", &month)];
+            if prev_month != month {
+                month_urls.push(listing_tpl.replace("{month}", &prev_month));
+            }
+
+            // (sort key, filename, listing base url) merged across
+            // months; a failed month listing doesn't sink the poll,
+            // but if EVERY listing fails the source is disconnected.
+            let mut found: Vec<((String, String), String, String)> = Vec::new();
+            let mut any_ok = false;
+            let mut last_err: Option<String> = None;
+            for url in &month_urls {
+                match self.poll_listing(url, &file_re).await {
+                    Ok(files) => {
+                        any_ok = true;
+                        for f in files {
+                            found.push((key_of(&f), f, url.trim_end_matches('/').to_string()));
                         }
                     }
-                    let fresh: Vec<(String, String)> = match &last_key {
-                        None => pending,
-                        Some(lk) => pending.into_iter().filter(|k| k > lk).collect(),
-                    };
-                    let mut did = 0usize;
-                    for (_key, fname) in fresh.into_iter().take(max_files) {
-                        let file_url = format!("{}/{}", url.trim_end_matches('/'), fname);
-                        match self
-                            .process_file(&tx, &file_url, &collector, filter_prefix.as_ref(), peer_asn_filter)
-                            .await
-                        {
-                            Ok(stats) => {
-                                updates_total += stats.updates;
-                                info!(
-                                    "{}: {} records={} ann={} wdr={} skipped={}",
-                                    self.name, fname, stats.records, stats.announces,
-                                    stats.withdrawals, stats.skipped
-                                );
-                                let _ = tx
-                                    .send(SourceMsg::Status(SourceStatus {
-                                        name: self.name.clone(),
-                                        kind: self.kind().to_string(),
-                                        connected: true,
-                                        detail: Some(format!("{} updates", updates_total)),
-                                        updates: updates_total,
-                                        last_update_at: Some(
-                                            chrono::Utc::now().to_rfc3339(),
-                                        ),
-                                    }))
-                                    .await;
-                            }
-                            Err(e) => warn!("{}: {} failed: {e:#}", self.name, fname),
-                        }
-                        last_key = Some(key_of(&fname));
-                        did += 1;
+                    Err(e) => {
+                        warn!("{}: listing {} failed: {e:#}", self.name, url);
+                        last_err = Some(format!("{e}"));
                     }
-                    if did == 0 {
+                }
+            }
+            if !any_ok {
+                let _ = tx
+                    .send(SourceMsg::Status(SourceStatus {
+                        name: self.name.clone(),
+                        kind: self.kind().to_string(),
+                        connected: false,
+                        detail: Some(format!(
+                            "listing failed: {}",
+                            last_err.unwrap_or_else(|| "unknown".into())
+                        )),
+                        updates: updates_total,
+                        last_update_at: None,
+                    }))
+                    .await;
+                tokio::time::sleep(Duration::from_secs(poll)).await;
+                continue;
+            }
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            // Same filename in both month dirs: keep the first (the
+            // current month's listing was fetched first).
+            found.dedup_by(|a, b| a.1 == b.1);
+
+            if first {
+                first = false;
+                if !start_all {
+                    if let Some(latest) = found.last() {
+                        info!(
+                            "{}: starting at latest update file {} (set start_mode=\"all\" to drain backlog)",
+                            self.name, latest.1
+                        );
+                        last_key = Some(latest.0.clone());
+                    }
+                }
+            }
+            let fresh: Vec<((String, String), String, String)> = match &last_key {
+                None => found,
+                Some(lk) => found.into_iter().filter(|(k, _, _)| k > lk).collect(),
+            };
+            let mut did = 0usize;
+            for (_key, fname, base) in fresh.into_iter().take(max_files) {
+                let file_url = format!("{}/{}", base, fname);
+                match self
+                    .process_file(&tx, &file_url, &collector, filter_prefix.as_ref(), peer_asn_filter)
+                    .await
+                {
+                    Ok(stats) => {
+                        updates_total += stats.updates;
+                        info!(
+                            "{}: {} records={} ann={} wdr={} skipped={}",
+                            self.name, fname, stats.records, stats.announces,
+                            stats.withdrawals, stats.skipped
+                        );
                         let _ = tx
                             .send(SourceMsg::Status(SourceStatus {
                                 name: self.name.clone(),
                                 kind: self.kind().to_string(),
                                 connected: true,
-                                detail: Some(format!("polling {} ({} updates)", collector, updates_total)),
+                                detail: Some(format!("{} updates", updates_total)),
                                 updates: updates_total,
-                                last_update_at: None,
+                                last_update_at: Some(
+                                    chrono::Utc::now().to_rfc3339(),
+                                ),
                             }))
                             .await;
                     }
+                    Err(e) => warn!("{}: {} failed: {e:#}", self.name, fname),
                 }
-                Err(e) => {
-                    warn!("{}: listing {} failed: {e:#}", self.name, url);
-                    let _ = tx
-                        .send(SourceMsg::Status(SourceStatus {
-                            name: self.name.clone(),
-                            kind: self.kind().to_string(),
-                            connected: false,
-                            detail: Some(format!("listing failed: {e}")),
-                            updates: updates_total,
-                            last_update_at: None,
-                        }))
-                        .await;
-                }
+                last_key = Some(key_of(&fname));
+                did += 1;
+            }
+            if did == 0 {
+                let _ = tx
+                    .send(SourceMsg::Status(SourceStatus {
+                        name: self.name.clone(),
+                        kind: self.kind().to_string(),
+                        connected: true,
+                        detail: Some(format!("polling {} ({} updates)", collector, updates_total)),
+                        updates: updates_total,
+                        last_update_at: None,
+                    }))
+                    .await;
             }
             tokio::time::sleep(Duration::from_secs(poll)).await;
         }
@@ -642,7 +683,12 @@ impl MrtUpdates {
         filter: Option<&pfx::PrefixRange>,
         peer_asn_filter: Option<u32>,
     ) -> anyhow::Result<UpdStats> {
-        let dest = download(url, self.download_timeout_secs()).await?;
+        let dest = download(
+            url,
+            self.download_timeout_secs(),
+            self.max_download_bytes(),
+        )
+        .await?;
         let path = dest.to_string_lossy().to_string();
         let name = self.name.clone();
         let collector = collector.to_string();
@@ -713,6 +759,16 @@ impl MrtUpdates {
             .get("download_timeout_secs")
             .and_then(|v| v.as_u64())
             .unwrap_or(300)
+    }
+
+    /// Cap on bytes fetched per update file (0 = unlimited). Defaults
+    /// to 8 GiB -- update files are far smaller, but the same bound
+    /// guards against a bad listing_url.
+    fn max_download_bytes(&self) -> u64 {
+        self.params
+            .get("max_download_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(8 * 1024 * 1024 * 1024)
     }
 }
 

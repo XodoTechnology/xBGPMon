@@ -353,11 +353,14 @@ fn parse_bgproutes_message(v: &Value, source: &str) -> Vec<BgpEvent> {
 
     // Announce iff "prefixes" is present; withdraws list theirs under
     // a different key ("withdraws" mirrors their MRT API naming).
+    // NOTE: "prefix" (singular) is deliberately NOT a fallback -- if
+    // bgproutes ever announces under that key we would invert it
+    // into a withdraw. Unknown shapes are skipped instead.
     let (kind, pfx_list) = match v.get("prefixes").and_then(|p| p.as_str()) {
         Some(list) => (EventKind::Announce, list),
         None => {
             let mut found = None;
-            for key in ["withdraws", "withdrawn_prefixes", "withdrawn", "prefix"] {
+            for key in ["withdraws", "withdrawn_prefixes", "withdrawn"] {
                 if let Some(s) = v.get(key).and_then(|p| p.as_str()) {
                     found = Some(s);
                     break;
@@ -534,7 +537,7 @@ mod tests {
 
     #[test]
     fn withdraw_fallback_keys() {
-        for key in ["withdrawn_prefixes", "withdrawn", "prefix"] {
+        for key in ["withdrawn_prefixes", "withdrawn"] {
             let v = json!({
                 "record_type": "bmp_update",
                 "vp": "65000_10.0.0.1",
